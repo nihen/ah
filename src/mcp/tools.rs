@@ -646,8 +646,9 @@ fn tool_show(p: &Params<'_>) -> Result<ToolOutput, String> {
     }
 
     if format == "json" {
-        let mut messages = show::collect_messages(&path, head);
-        let truncated = fit_chars(&mut messages, max_chars, |(_, t)| t.chars().count());
+        let (mut messages, retained_truncated) = show::collect_messages(&path, head);
+        let truncated =
+            fit_chars(&mut messages, max_chars, |(_, t)| t.chars().count()) || retained_truncated;
         let messages: Vec<Value> = messages
             .into_iter()
             .map(|(role, text)| json!({ "role": role, "text": text }))
@@ -666,8 +667,9 @@ fn tool_show(p: &Params<'_>) -> Result<ToolOutput, String> {
         });
     }
 
-    let markdown = show::render_md(&path, head);
+    let (markdown, retained_truncated) = show::render_md(&path, head);
     let (markdown, truncated) = truncate_chars(&markdown, max_chars);
+    let truncated = truncated || retained_truncated;
     Ok(ToolOutput {
         text: markdown.clone(),
         structured: json!({

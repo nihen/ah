@@ -689,10 +689,16 @@ pub fn resolve_fields_with_mmap(
 
     let message_results = if needs_heavy {
         let mut collected = Vec::new();
+        let mut retained = 0usize;
         iter_msgs!(plugin, path, &mut |message| {
             if crate::cancel::requested() {
                 return false;
             }
+            let cost = message.text.len().saturating_add(128);
+            if retained.saturating_add(cost) > crate::show::MAX_RETAINED_TRANSCRIPT_BYTES {
+                return false;
+            }
+            retained += cost;
             collected.push(message);
             true
         });
