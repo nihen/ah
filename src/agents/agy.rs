@@ -65,7 +65,7 @@ fn open_db_read_only(db: &Path) -> Option<Connection> {
     let real = fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let wal = format!("{}-wal", real.display());
-    let conn = if Path::new(&wal).exists() {
+    let mut conn = if Path::new(&wal).exists() {
         Connection::open_with_flags(&real, flags)
     } else {
         Connection::open_with_flags(
@@ -75,6 +75,12 @@ fn open_db_read_only(db: &Path) -> Option<Connection> {
     }
     .ok()?;
     let _ = conn.busy_timeout(Duration::from_secs(2));
+    conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1 << 20);
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    conn.progress_handler(
+        1000,
+        Some(move || crate::cancel::requested() || std::time::Instant::now() >= deadline),
+    );
     Some(conn)
 }
 
@@ -127,9 +133,10 @@ impl SessionIndex {
         // conversation_summaries.db: authoritative SQLite store kept up to date
         // by the Antigravity language server (cwd, title, parent, archive state).
         if let Some(conn) = open_db_read_only(&base.join("conversation_summaries.db")) {
+            let mut remaining_bytes: usize = 16 << 20;
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT conversation_id, title, workspace_uris, parent_conversation_id \
-                 FROM conversation_summaries",
+                 FROM conversation_summaries LIMIT 10000",
             ) && let Ok(rows) = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -139,6 +146,11 @@ impl SessionIndex {
                 ))
             }) {
                 for (id, title, uris_json, parent) in rows.flatten() {
+                    let size = id.len() + title.len() + uris_json.len() + parent.len();
+                    let Some(left) = remaining_bytes.checked_sub(size) else {
+                        break;
+                    };
+                    remaining_bytes = left;
                     if let Ok(serde_json::Value::Array(uris)) =
                         serde_json::from_str::<serde_json::Value>(&uris_json)
                         && let Some(cwd) = pick_cwd_from_uris(&uris)
@@ -156,13 +168,17 @@ impl SessionIndex {
                 }
             }
 
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")
+            if let Ok(mut stmt) = conn
+                .prepare("SELECT conversation_id, parent_id FROM conversation_parents LIMIT 10000")
                 && let Ok(rows) = stmt.query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
             {
                 for (id, parent) in rows.flatten() {
+                    let Some(left) = remaining_bytes.checked_sub(id.len() + parent.len()) else {
+                        break;
+                    };
+                    remaining_bytes = left;
                     let parent = parent.trim();
                     if !parent.is_empty() {
                         parent_by_id.entry(id).or_insert_with(|| parent.to_string());
@@ -176,6 +192,10 @@ impl SessionIndex {
             ) && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
             {
                 for id in rows.flatten() {
+                    let Some(left) = remaining_bytes.checked_sub(id.len()) else {
+                        break;
+                    };
+                    remaining_bytes = left;
                     archived_ids.insert(id);
                 }
             }
@@ -883,4 +903,18 @@ mod tests {
         assert!(PLUGIN.is_archived(&p));
         drop(conn);
     }
+}
+
+#[test]
+fn metadata_query_interrupts_an_unbounded_recursive_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("conversation_summaries.db");
+    rusqlite::Connection::open(&db).unwrap().execute_batch(
+        "CREATE VIEW endless AS WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x) SELECT n FROM x;"
+    ).unwrap();
+    let conn = open_db_read_only(&db).unwrap();
+    let start = std::time::Instant::now();
+    let result = conn.query_row("SELECT sum(n) FROM endless", [], |row| row.get::<_, i64>(0));
+    assert!(result.is_err());
+    assert!(start.elapsed() < Duration::from_secs(5));
 }
