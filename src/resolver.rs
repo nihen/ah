@@ -690,13 +690,40 @@ pub fn resolve_fields_with_mmap(
     let message_results = if needs_heavy {
         let mut collected = Vec::new();
         let mut retained = 0usize;
+        let mut last_prompt = None;
+        let mut turn_count = 0usize;
+        let mut prompt_times = Vec::new();
+        let mut truncated = false;
+        let needs_tail = resolve_message_fields_list
+            .iter()
+            .any(|field| matches!(field, Field::LastPrompt | Field::Turns | Field::PromptTimes));
         iter_msgs!(plugin, path, &mut |message| {
             if crate::cancel::requested() {
                 return false;
             }
+            if message.role == MessageRole::User {
+                turn_count += 1;
+                if resolve_message_fields_list.contains(&Field::LastPrompt) {
+                    let mut end = message
+                        .text
+                        .len()
+                        .min(crate::show::MAX_RETAINED_TRANSCRIPT_BYTES);
+                    while !message.text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    last_prompt = Some(message.text[..end].to_owned());
+                    truncated |= end < message.text.len();
+                }
+                if resolve_message_fields_list.contains(&Field::PromptTimes)
+                    && prompt_times.len() < 1_000_000
+                {
+                    prompt_times.push(message.time);
+                }
+            }
             let cost = message.text.len().saturating_add(128);
             if retained.saturating_add(cost) > crate::show::MAX_RETAINED_TRANSCRIPT_BYTES {
-                return false;
+                truncated = true;
+                return needs_tail;
             }
             retained += cost;
             collected.push(message);
@@ -707,13 +734,20 @@ pub fn resolve_fields_with_mmap(
             &resolve_message_fields_list,
             opts.transcript_limit,
         );
+        if resolve_message_fields_list.contains(&Field::LastPrompt) {
+            result.insert(Field::LastPrompt, last_prompt.unwrap_or_default());
+        }
+        if resolve_message_fields_list.contains(&Field::Turns) {
+            result.insert(Field::Turns, turn_count.to_string());
+        }
         if resolve_message_fields_list.contains(&Field::PromptTimes) {
-            let times = collected
-                .iter()
-                .filter(|m| m.role == MessageRole::User)
-                .map(|m| m.time)
-                .collect();
-            result.insert(Field::PromptTimes, prompt_times_json(plugin, path, times));
+            result.insert(
+                Field::PromptTimes,
+                prompt_times_json(plugin, path, prompt_times),
+            );
+        }
+        if truncated {
+            eprintln!("Transcript fields truncated at the retained-data safety limit.");
         }
         result
     } else if needs_any_message {
@@ -1429,4 +1463,31 @@ mod tests {
         let opts = ResolveOpts::new("", 0, 0);
         assert!(opts.query_re.is_none());
     }
+}
+
+#[test]
+fn last_prompt_is_resolved_beyond_the_retained_transcript_prefix() {
+    use std::io::Write;
+    crate::config::init(Path::new("/nonexistent/home"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollout-2026-09-27T10-00-00-tail.jsonl");
+    let mut out = std::fs::File::create(&path).unwrap();
+    let text = "x".repeat(1 << 20);
+    for _ in 0..10 {
+        writeln!(out, "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}})).unwrap();
+    }
+    writeln!(out, "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"latest prompt"}]}})).unwrap();
+    drop(out);
+    let result = resolve_fields(
+        &path,
+        crate::agents::find_plugin("codex").unwrap(),
+        SystemTime::now(),
+        dir.path(),
+        &[Field::LastPrompt],
+        &ResolveOpts::default(),
+    );
+    assert_eq!(
+        result.get(&Field::LastPrompt).map(String::as_str),
+        Some("latest prompt")
+    );
 }
