@@ -103,6 +103,18 @@ fn app_threads() -> &'static [AppThread] {
     })
 }
 
+/// A temporary directory for the catalog snapshot, readable only by the
+/// owner: the copy holds the user's thread titles and paths.
+fn private_catalog_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 /// Rows of the app catalog `db` for the login's `host`
 /// (`chatgpt:<account>:<user>`). The live database is in WAL mode; it is
 /// copied, with its log, and the copy is read, so nothing is written next
@@ -111,7 +123,7 @@ fn read_app_threads(db: &Path, host: &str) -> Option<Vec<AppThread>> {
     if !db.is_file() {
         return None;
     }
-    let dir = tempfile::tempdir().ok()?;
+    let dir = private_catalog_dir().ok()?;
     let copy = dir.path().join("codex.db");
     fs::copy(db, &copy).ok()?;
     let wal = PathBuf::from(format!("{}-wal", db.display()));
@@ -1899,6 +1911,16 @@ mod tests {
                     Some("login rejected")
                 );
             },
+        );
+    }
+
+    #[test]
+    fn catalog_snapshot_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_catalog_dir().unwrap();
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o077,
+            0
         );
     }
 }
