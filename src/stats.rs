@@ -1119,14 +1119,14 @@ mod tests {
         assert_eq!(grouped(1000), "1,000");
         assert_eq!(grouped(1234567), "1,234,567");
     }
-}
 
-#[test]
-fn fit_handles_long_combining_model_names() {
-    let name = format!("m{}{}", "\u{301}".repeat(100_000), "x".repeat(48));
-    let result = fit(&name, 12);
-    assert_eq!(width(&result), 12);
-    assert!(result.ends_with('…'));
-    assert_eq!(fit("model", 12), "model");
-    assert_eq!(fit("abcdef", 4), "abc…");
+    #[test]
+    fn fit_handles_long_combining_model_names() {
+        let name = format!("m{}{}", "\u{301}".repeat(100_000), "x".repeat(48));
+        let result = fit(&name, 12);
+        assert_eq!(width(&result), 12);
+        assert!(result.ends_with('…'));
+        assert_eq!(fit("model", 12), "model");
+        assert_eq!(fit("abcdef", 4), "abc…");
+    }
 }
