@@ -34,11 +34,14 @@ fn fit(text: &str, max: usize) -> String {
         return text.to_string();
     }
     let mut cut = String::new();
+    let mut columns = 0usize;
     for c in text.chars() {
-        if width(&cut) + UnicodeWidthChar::width(c).unwrap_or(0) + 1 > max {
+        let next = UnicodeWidthChar::width(c).unwrap_or(0);
+        if columns.saturating_add(next).saturating_add(1) > max {
             break;
         }
         cut.push(c);
+        columns += next;
     }
     cut.push('…');
     cut
@@ -1115,5 +1118,15 @@ mod tests {
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(1000), "1,000");
         assert_eq!(grouped(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn fit_handles_long_combining_model_names() {
+        let name = format!("m{}{}", "\u{301}".repeat(100_000), "x".repeat(48));
+        let result = fit(&name, 12);
+        assert_eq!(width(&result), 12);
+        assert!(result.ends_with('…'));
+        assert_eq!(fit("model", 12), "model");
+        assert_eq!(fit("abcdef", 4), "abc…");
     }
 }
