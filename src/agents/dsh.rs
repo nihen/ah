@@ -976,17 +976,18 @@ mod tests {
         assert_eq!(&*log, data);
         assert_eq!(&*log.into_session_bytes(), data);
     }
-}
 
-#[test]
-fn prompt_discovery_stops_before_large_later_frames() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("session.jsonl.zstd");
-    let prompt = b"{\"type\":\"user/message\",\"data\":{\"source\":{\"kind\":\"user\"},\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n";
-    let mut data = zstd::stream::encode_all(&prompt[..], 1).unwrap();
-    data.extend(
-        zstd::stream::encode_all(&vec![b'x'; (MAX_PROMPT_SCAN_BYTES + 1) as usize][..], 1).unwrap(),
-    );
-    std::fs::write(&path, data).unwrap();
-    assert!(has_prompt(&path));
+    #[test]
+    fn prompt_discovery_stops_before_large_later_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl.zstd");
+        let prompt = b"{\"type\":\"user/message\",\"data\":{\"source\":{\"kind\":\"user\"},\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n";
+        let mut data = zstd::stream::encode_all(&prompt[..], 1).unwrap();
+        data.extend(
+            zstd::stream::encode_all(&vec![b'x'; (MAX_PROMPT_SCAN_BYTES + 1) as usize][..], 1)
+                .unwrap(),
+        );
+        std::fs::write(&path, data).unwrap();
+        assert!(has_prompt(&path));
+    }
 }
