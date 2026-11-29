@@ -431,15 +431,40 @@ fn run_pretty(path: &std::path::Path, head: Option<usize>, hl_re: Option<&regex:
     }
 }
 
+/// Most message text kept in memory for one transcript: by
+/// `collect_messages` and `render_md`, and by the transcript fields of a
+/// session.
+pub(crate) const MAX_RETAINED_TRANSCRIPT_BYTES: usize = 8 << 20;
+
 /// The first `head` conversation messages (all when `None` or 0), as
-/// `(role, text)` with the role spelled as in `show --json`.
+/// `(role, text)` with the role spelled as in `show --json`, and whether
+/// they were cut at `MAX_RETAINED_TRANSCRIPT_BYTES`.
 pub(crate) fn collect_messages(
     path: &std::path::Path,
     head: Option<usize>,
-) -> Vec<(&'static str, String)> {
+) -> (Vec<(&'static str, String)>, bool) {
     let mut out = Vec::new();
-    for_each_message(path, head, &mut |role, text| out.push((role, text)));
-    out
+    let mut retained = 0usize;
+    let mut truncated = false;
+    let plugin = agents::find_plugin_for_path(path);
+    plugin.iter_messages(path, &mut |message| {
+        if crate::cancel::checkpoint() || head.is_some_and(|n| n > 0 && out.len() >= n) {
+            return false;
+        }
+        let cost = message.text.len().saturating_add(128);
+        if retained.saturating_add(cost) > MAX_RETAINED_TRANSCRIPT_BYTES {
+            truncated = true;
+            return false;
+        }
+        retained += cost;
+        let role = match message.role {
+            MessageRole::User => "user",
+            MessageRole::Assistant => "assistant",
+        };
+        out.push((role, message.text));
+        true
+    });
+    (out, truncated)
 }
 
 /// Visit the first `head` conversation messages (all when `None` or 0)
@@ -502,15 +527,20 @@ fn md_section(first: bool, role: &str, text: &str) -> String {
 }
 
 /// The transcript as Markdown (`## User` / `## Assistant` sections separated
-/// by `---`), exactly what `show --md` prints.
-pub(crate) fn render_md(path: &std::path::Path, head: Option<usize>) -> String {
+/// by `---`), exactly what `show --md` prints, and whether it was cut at
+/// `MAX_RETAINED_TRANSCRIPT_BYTES`.
+pub(crate) fn render_md(path: &std::path::Path, head: Option<usize>) -> (String, bool) {
+    let (messages, mut truncated) = collect_messages(path, head);
     let mut out = String::new();
-    let mut first = true;
-    for_each_message(path, head, &mut |role, text| {
-        out.push_str(&md_section(first, role, &text));
-        first = false;
-    });
-    out
+    for (role, text) in messages {
+        let section = md_section(out.is_empty(), role, &text);
+        if out.len().saturating_add(section.len()) > MAX_RETAINED_TRANSCRIPT_BYTES {
+            truncated = true;
+            break;
+        }
+        out.push_str(&section);
+    }
+    (out, truncated)
 }
 
 fn run_md(path: &std::path::Path, head: Option<usize>) {
@@ -809,5 +839,33 @@ mod tests {
             .collect();
         assert_eq!(outside, ["## User"]);
         assert_eq!(md_fence("plain"), "```\nplain\n```");
+    }
+
+    #[test]
+    fn retained_transcripts_stop_before_accumulating_unbounded_messages() {
+        use std::io::Write;
+        crate::config::init(std::path::Path::new("/nonexistent/home"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(".codex/sessions/rollout-2026-09-27T10-00-00-budget.jsonl.zst");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut encoder =
+            zstd::stream::write::Encoder::new(std::fs::File::create(&path).unwrap(), 1).unwrap();
+        let text = "x".repeat(1 << 20);
+        for _ in 0..20 {
+            writeln!(encoder, "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}})).unwrap();
+        }
+        encoder.finish().unwrap();
+        let (messages, truncated) = collect_messages(&path, None);
+        assert!(truncated);
+        assert!(!messages.is_empty());
+        assert!(
+            messages.iter().map(|(_, text)| text.len()).sum::<usize>()
+                <= MAX_RETAINED_TRANSCRIPT_BYTES
+        );
+        let (md, truncated) = render_md(&path, None);
+        assert!(truncated);
+        assert!(md.len() <= MAX_RETAINED_TRANSCRIPT_BYTES);
     }
 }
