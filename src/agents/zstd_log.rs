@@ -345,9 +345,22 @@ pub(super) fn decode_whole(path: &Path, max_bytes: u64) -> Option<SessionBytes> 
     })
 }
 
+/// Decode complete frames, retaining the valid prefix of a log still being
+/// written, while holding the whole-log slot until its bytes are released.
+pub(super) fn decode_prefix(path: &Path, max_bytes: u64) -> Option<SessionBytes> {
+    let slot = WholeLogSlot::acquire();
+    let data = mmap_file(path)?;
+    let bytes = decode_frames(&data, usize::MAX, max_bytes);
+    Some(SessionBytes::Guarded {
+        bytes,
+        _guard: Box::new(slot),
+    })
+}
+
 /// A log as text: the file itself, or its decoded frames.
 pub(super) enum Log {
     Plain(memmap2::Mmap),
+    Guarded(SessionBytes),
     Decoded(Rc<Vec<u8>>),
 }
 
@@ -357,6 +370,7 @@ impl std::ops::Deref for Log {
     fn deref(&self) -> &[u8] {
         match self {
             Log::Plain(mmap) => mmap,
+            Log::Guarded(bytes) => bytes,
             Log::Decoded(bytes) => bytes,
         }
     }
@@ -368,6 +382,7 @@ impl Log {
     pub(super) fn into_session_bytes(self) -> SessionBytes {
         match self {
             Log::Plain(mmap) => SessionBytes::Mmap(mmap),
+            Log::Guarded(bytes) => bytes,
             Log::Decoded(bytes) => {
                 LAST_DECODED.with_borrow_mut(|last| *last = None);
                 SessionBytes::Owned(Rc::try_unwrap(bytes).unwrap_or_else(|shared| shared.to_vec()))
