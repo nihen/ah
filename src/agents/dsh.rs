@@ -35,7 +35,11 @@ const MAX_PROMPT_SCAN_BYTES: u64 = 16 << 20;
 const MAX_HEADER_BYTES: u64 = 1 << 20;
 
 fn read_log(path: &Path) -> Option<Log> {
-    zstd_log::read_log(path, is_compressed(path), MAX_LOG_BYTES)
+    if is_compressed(path) {
+        zstd_log::decode_prefix(path, MAX_LOG_BYTES).map(Log::Guarded)
+    } else {
+        zstd_log::read_log(path, false, MAX_LOG_BYTES)
+    }
 }
 
 /// Format generation in a log's file name: `session.jsonl[.zstd]` is 0 and
@@ -948,4 +952,16 @@ mod tests {
                 .any(|(_, t)| t.contains("runtime context") || t.contains("attempt"))
         );
     }
+}
+
+#[test]
+fn decoded_dsh_logs_hold_the_shared_retention_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl.zstd");
+    let data = b"{\"type\":\"session\",\"id\":\"safe\"}\n";
+    std::fs::write(&path, zstd::stream::encode_all(&data[..], 1).unwrap()).unwrap();
+    let log = read_log(&path).unwrap();
+    assert!(matches!(&log, Log::Guarded(_)));
+    assert_eq!(&*log, data);
+    assert_eq!(&*log.into_session_bytes(), data);
 }
