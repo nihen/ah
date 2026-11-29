@@ -82,12 +82,9 @@ fn has_prompt_streamed(path: &Path) -> bool {
         return false;
     };
     let holds_prompt = |text: &[u8]| {
-        let mut found = false;
-        for_each_event(text, |kind, val| {
-            found = !messages_of(kind, val).is_empty() && kind == "user/message";
-            !found
-        });
-        found
+        super::common::jsonl_lines(text)
+            .filter(|line| may_be_read(line))
+            .any(prompt_event_has_text)
     };
     if !is_compressed(path) {
         return holds_prompt(&data[..data.len().min(MAX_PROMPT_SCAN_BYTES as usize)]);
@@ -106,6 +103,77 @@ fn has_prompt_streamed(path: &Path) -> bool {
         },
     );
     found
+}
+
+#[derive(serde::Deserialize)]
+struct PromptPart {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    text: Option<String>,
+}
+
+struct PromptParts(bool);
+
+impl<'de> serde::Deserialize<'de> for PromptParts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PartsVisitor;
+        impl<'de> serde::de::Visitor<'de> for PartsVisitor {
+            type Value = PromptParts;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a message content array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while let Some(part) = seq.next_element::<PromptPart>()? {
+                    if crate::cancel::requested() {
+                        return Err(serde::de::Error::custom("cancelled"));
+                    }
+                    found |= part.kind.as_deref() == Some("text")
+                        && part
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| !text.trim().is_empty());
+                }
+                Ok(PromptParts(found))
+            }
+        }
+        deserializer.deserialize_seq(PartsVisitor)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PromptSource {
+    kind: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct PromptData {
+    source: Option<PromptSource>,
+    content: Option<PromptParts>,
+}
+
+#[derive(serde::Deserialize)]
+struct PromptEvent {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    data: Option<PromptData>,
+}
+
+/// Whether the event on `line` is a prompt with text, as `messages_of`
+/// would find it, reading only the fields that tell.
+fn prompt_event_has_text(line: &[u8]) -> bool {
+    let Ok(event) = serde_json::from_slice::<PromptEvent>(line) else {
+        return false;
+    };
+    let Some(data) = event.data else { return false };
+    event.kind.as_deref() == Some("user/message")
+        && data.source.is_some_and(|source| {
+            matches!(source.kind.as_deref(), Some("user" | "user-question-reply"))
+        })
+        && data.content.is_some_and(|parts| parts.0)
 }
 
 fn header_of(log: &[u8]) -> Option<serde_json::Value> {
@@ -989,5 +1057,17 @@ mod tests {
         );
         std::fs::write(&path, data).unwrap();
         assert!(has_prompt(&path));
+    }
+
+    #[test]
+    fn prompt_detection_skips_unrelated_large_json_arrays() {
+        let ignored = "0,".repeat(100_000) + "0";
+        let line = format!(
+            r#"{{"type":"user/message","data":{{"source":{{"kind":"user"}},"ignored":[{}],"content":[{{"type":"text","text":"hello"}}]}}}}"#,
+            ignored
+        );
+        assert!(prompt_event_has_text(line.as_bytes()));
+        let line = line.replace("\"kind\":\"user\"", "\"kind\":\"runtime\"");
+        assert!(!prompt_event_has_text(line.as_bytes()));
     }
 }
