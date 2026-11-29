@@ -75,12 +75,14 @@ fn open_db_read_only(db: &Path) -> Option<Connection> {
     }
     .ok()?;
     let _ = conn.busy_timeout(Duration::from_secs(2));
-    conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1 << 20);
+    conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1 << 20)
+        .ok()?;
     let deadline = std::time::Instant::now() + Duration::from_millis(250);
     conn.progress_handler(
         1000,
         Some(move || crate::cancel::requested() || std::time::Instant::now() >= deadline),
-    );
+    )
+    .ok()?;
     Some(conn)
 }
 
