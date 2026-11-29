@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use super::common::{
     SessionBytes, is_safe_cli_id, mmap_file, strip_home, visit_tool_call, visit_tool_output,
 };
-use super::zstd_log::{self, Log, decode_frames, for_each_frame};
+use super::zstd_log::{self, Log, decode_frames};
 use super::{AgentPlugin, MemoryKind, MemorySource, Message};
 
 pub static PLUGIN: DshPlugin = DshPlugin;
@@ -74,6 +74,10 @@ fn read_header(path: &Path) -> Option<serde_json::Value> {
 /// Whether the log holds a prompt. A compressed log is decoded only as far
 /// as its first prompt, which is in the first batch of events.
 fn has_prompt(path: &Path) -> bool {
+    zstd_log::with_discovery_slot(|| has_prompt_streamed(path))
+}
+
+fn has_prompt_streamed(path: &Path) -> bool {
     let Some(data) = mmap_file(path) else {
         return false;
     };
@@ -86,13 +90,21 @@ fn has_prompt(path: &Path) -> bool {
         found
     };
     if !is_compressed(path) {
-        return holds_prompt(&data);
+        return holds_prompt(&data[..data.len().min(MAX_PROMPT_SCAN_BYTES as usize)]);
     }
     let mut found = false;
-    for_each_frame(&data, MAX_PROMPT_SCAN_BYTES, |text| {
-        found = holds_prompt(&text);
-        !found
-    });
+    let Ok(input) = zstd_log::open(path) else {
+        return false;
+    };
+    zstd_log::for_each_line(
+        input,
+        MAX_PROMPT_SCAN_BYTES,
+        MAX_PROMPT_SCAN_BYTES as usize,
+        |line| {
+            found = holds_prompt(line);
+            !found
+        },
+    );
     found
 }
 
@@ -963,5 +975,19 @@ mod tests {
         assert!(matches!(&log, Log::Guarded(_)));
         assert_eq!(&*log, data);
         assert_eq!(&*log.into_session_bytes(), data);
+    }
+
+    #[test]
+    fn prompt_discovery_stops_before_large_later_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl.zstd");
+        let prompt = b"{\"type\":\"user/message\",\"data\":{\"source\":{\"kind\":\"user\"},\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n";
+        let mut data = zstd::stream::encode_all(&prompt[..], 1).unwrap();
+        data.extend(
+            zstd::stream::encode_all(&vec![b'x'; (MAX_PROMPT_SCAN_BYTES + 1) as usize][..], 1)
+                .unwrap(),
+        );
+        std::fs::write(&path, data).unwrap();
+        assert!(has_prompt(&path));
     }
 }

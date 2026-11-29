@@ -78,6 +78,15 @@ impl Drop for Slot {
 }
 
 static LONG_LINES: Slots = Slots::new(MAX_PARALLEL_LONG_LINES);
+/// Prompt scans run at the same time, across threads: each may hold a
+/// line of up to its scan limit.
+static DISCOVERY_SCANS: Slots = Slots::new(2);
+
+/// Run `scan` holding one of the `DISCOVERY_SCANS` slots.
+pub(super) fn with_discovery_slot<T>(scan: impl FnOnce() -> T) -> T {
+    let _slot = DISCOVERY_SCANS.acquire();
+    scan()
+}
 
 /// Holds one of the `MAX_PARALLEL_DECODES` slots while alive.
 struct DecodeSlot;
