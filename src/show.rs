@@ -431,10 +431,14 @@ fn run_pretty(path: &std::path::Path, head: Option<usize>, hl_re: Option<&regex:
     }
 }
 
-/// The first `head` conversation messages (all when `None` or 0), as
-/// `(role, text)` with the role spelled as in `show --json`.
+/// Most message text kept in memory for one transcript: by
+/// `collect_messages` and `render_md`, and by the transcript fields of a
+/// session.
 pub(crate) const MAX_RETAINED_TRANSCRIPT_BYTES: usize = 8 << 20;
 
+/// The first `head` conversation messages (all when `None` or 0), as
+/// `(role, text)` with the role spelled as in `show --json`, and whether
+/// they were cut at `MAX_RETAINED_TRANSCRIPT_BYTES`.
 pub(crate) fn collect_messages(
     path: &std::path::Path,
     head: Option<usize>,
@@ -523,7 +527,8 @@ fn md_section(first: bool, role: &str, text: &str) -> String {
 }
 
 /// The transcript as Markdown (`## User` / `## Assistant` sections separated
-/// by `---`), exactly what `show --md` prints.
+/// by `---`), exactly what `show --md` prints, and whether it was cut at
+/// `MAX_RETAINED_TRANSCRIPT_BYTES`.
 pub(crate) fn render_md(path: &std::path::Path, head: Option<usize>) -> (String, bool) {
     let (messages, mut truncated) = collect_messages(path, head);
     let mut out = String::new();
@@ -835,31 +840,32 @@ mod tests {
         assert_eq!(outside, ["## User"]);
         assert_eq!(md_fence("plain"), "```\nplain\n```");
     }
-}
 
-#[test]
-fn retained_transcripts_stop_before_accumulating_unbounded_messages() {
-    use std::io::Write;
-    crate::config::init(std::path::Path::new("/nonexistent/home"));
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir
-        .path()
-        .join(".codex/sessions/rollout-2026-09-27T10-00-00-budget.jsonl.zst");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut encoder =
-        zstd::stream::write::Encoder::new(std::fs::File::create(&path).unwrap(), 1).unwrap();
-    let text = "x".repeat(1 << 20);
-    for _ in 0..20 {
-        writeln!(encoder, "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}})).unwrap();
+    #[test]
+    fn retained_transcripts_stop_before_accumulating_unbounded_messages() {
+        use std::io::Write;
+        crate::config::init(std::path::Path::new("/nonexistent/home"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(".codex/sessions/rollout-2026-09-27T10-00-00-budget.jsonl.zst");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut encoder =
+            zstd::stream::write::Encoder::new(std::fs::File::create(&path).unwrap(), 1).unwrap();
+        let text = "x".repeat(1 << 20);
+        for _ in 0..20 {
+            writeln!(encoder, "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}})).unwrap();
+        }
+        encoder.finish().unwrap();
+        let (messages, truncated) = collect_messages(&path, None);
+        assert!(truncated);
+        assert!(!messages.is_empty());
+        assert!(
+            messages.iter().map(|(_, text)| text.len()).sum::<usize>()
+                <= MAX_RETAINED_TRANSCRIPT_BYTES
+        );
+        let (md, truncated) = render_md(&path, None);
+        assert!(truncated);
+        assert!(md.len() <= MAX_RETAINED_TRANSCRIPT_BYTES);
     }
-    encoder.finish().unwrap();
-    let (messages, truncated) = collect_messages(&path, None);
-    assert!(truncated);
-    assert!(!messages.is_empty());
-    assert!(
-        messages.iter().map(|(_, text)| text.len()).sum::<usize>() <= MAX_RETAINED_TRANSCRIPT_BYTES
-    );
-    let (md, truncated) = render_md(&path, None);
-    assert!(truncated);
-    assert!(md.len() <= MAX_RETAINED_TRANSCRIPT_BYTES);
 }

@@ -720,8 +720,12 @@ pub fn resolve_fields_with_mmap(
                     prompt_times.push(message.time);
                 }
             }
+            // Messages are kept up to the first that does not fit, so the
+            // kept ones stay a contiguous prefix of the transcript.
             let cost = message.text.len().saturating_add(128);
-            if retained.saturating_add(cost) > crate::show::MAX_RETAINED_TRANSCRIPT_BYTES {
+            if truncated
+                || retained.saturating_add(cost) > crate::show::MAX_RETAINED_TRANSCRIPT_BYTES
+            {
                 truncated = true;
                 return needs_tail;
             }
@@ -1463,31 +1467,63 @@ mod tests {
         let opts = ResolveOpts::new("", 0, 0);
         assert!(opts.query_re.is_none());
     }
-}
 
-#[test]
-fn last_prompt_is_resolved_beyond_the_retained_transcript_prefix() {
-    use std::io::Write;
-    crate::config::init(Path::new("/nonexistent/home"));
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("rollout-2026-09-27T10-00-00-tail.jsonl");
-    let mut out = std::fs::File::create(&path).unwrap();
-    let text = "x".repeat(1 << 20);
-    for _ in 0..10 {
-        writeln!(out, "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}})).unwrap();
+    #[test]
+    fn last_prompt_is_resolved_beyond_the_retained_transcript_prefix() {
+        use std::io::Write;
+        crate::config::init(Path::new("/nonexistent/home"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-2026-09-27T10-00-00-tail.jsonl");
+        let mut out = std::fs::File::create(&path).unwrap();
+        let text = "x".repeat(1 << 20);
+        for _ in 0..10 {
+            writeln!(out, "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}})).unwrap();
+        }
+        writeln!(out, "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"latest prompt"}]}})).unwrap();
+        drop(out);
+        let result = resolve_fields(
+            &path,
+            crate::agents::find_plugin("codex").unwrap(),
+            SystemTime::now(),
+            dir.path(),
+            &[Field::LastPrompt],
+            &ResolveOpts::default(),
+        );
+        assert_eq!(
+            result.get(&Field::LastPrompt).map(String::as_str),
+            Some("latest prompt")
+        );
     }
-    writeln!(out, "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"latest prompt"}]}})).unwrap();
-    drop(out);
-    let result = resolve_fields(
-        &path,
-        crate::agents::find_plugin("codex").unwrap(),
-        SystemTime::now(),
-        dir.path(),
-        &[Field::LastPrompt],
-        &ResolveOpts::default(),
-    );
-    assert_eq!(
-        result.get(&Field::LastPrompt).map(String::as_str),
-        Some("latest prompt")
-    );
+
+    #[test]
+    fn retained_transcript_fields_keep_a_contiguous_prefix() {
+        use std::io::Write;
+        crate::config::init(Path::new("/nonexistent/home"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-2026-09-27T10-00-00-prefix.jsonl");
+        let mut out = std::fs::File::create(&path).unwrap();
+        let user = |text: &str| serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+        writeln!(out, "{}", user("first")).unwrap();
+        writeln!(
+            out,
+            "{}",
+            user(&"x".repeat(crate::show::MAX_RETAINED_TRANSCRIPT_BYTES))
+        )
+        .unwrap();
+        writeln!(out, "{}", user("after")).unwrap();
+        drop(out);
+        let result = resolve_fields(
+            &path,
+            crate::agents::find_plugin("codex").unwrap(),
+            SystemTime::now(),
+            dir.path(),
+            &[Field::Prompts, Field::Turns],
+            &ResolveOpts::default(),
+        );
+        assert_eq!(
+            result.get(&Field::Prompts).map(String::as_str),
+            Some(r#"["first"]"#)
+        );
+        assert_eq!(result.get(&Field::Turns).map(String::as_str), Some("3"));
+    }
 }
