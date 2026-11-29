@@ -77,7 +77,9 @@ fn open_db_read_only(db: &Path) -> Option<Connection> {
     let _ = conn.busy_timeout(Duration::from_secs(2));
     conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1 << 20)
         .ok()?;
-    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    // Every query on this connection ends by this deadline, so that a view
+    // that never stops (e.g. an endless recursive one) cannot hang listing.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
     conn.progress_handler(
         1000,
         Some(move || crate::cancel::requested() || std::time::Instant::now() >= deadline),
@@ -138,7 +140,7 @@ impl SessionIndex {
             let mut remaining_bytes: usize = 16 << 20;
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT conversation_id, title, workspace_uris, parent_conversation_id \
-                 FROM conversation_summaries LIMIT 10000",
+                 FROM conversation_summaries LIMIT 100000",
             ) && let Ok(rows) = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -171,7 +173,7 @@ impl SessionIndex {
             }
 
             if let Ok(mut stmt) = conn
-                .prepare("SELECT conversation_id, parent_id FROM conversation_parents LIMIT 10000")
+                .prepare("SELECT conversation_id, parent_id FROM conversation_parents LIMIT 100000")
                 && let Ok(rows) = stmt.query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
@@ -905,18 +907,18 @@ mod tests {
         assert!(PLUGIN.is_archived(&p));
         drop(conn);
     }
-}
 
-#[test]
-fn metadata_query_interrupts_an_unbounded_recursive_view() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("conversation_summaries.db");
-    rusqlite::Connection::open(&db).unwrap().execute_batch(
-        "CREATE VIEW endless AS WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x) SELECT n FROM x;"
-    ).unwrap();
-    let conn = open_db_read_only(&db).unwrap();
-    let start = std::time::Instant::now();
-    let result = conn.query_row("SELECT sum(n) FROM endless", [], |row| row.get::<_, i64>(0));
-    assert!(result.is_err());
-    assert!(start.elapsed() < Duration::from_secs(5));
+    #[test]
+    fn metadata_query_interrupts_an_unbounded_recursive_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("conversation_summaries.db");
+        rusqlite::Connection::open(&db).unwrap().execute_batch(
+            "CREATE VIEW endless AS WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x) SELECT n FROM x;"
+        ).unwrap();
+        let conn = open_db_read_only(&db).unwrap();
+        let start = std::time::Instant::now();
+        let result = conn.query_row("SELECT sum(n) FROM endless", [], |row| row.get::<_, i64>(0));
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 }
