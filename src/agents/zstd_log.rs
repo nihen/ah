@@ -78,6 +78,12 @@ impl Drop for Slot {
 }
 
 static LONG_LINES: Slots = Slots::new(MAX_PARALLEL_LONG_LINES);
+static DISCOVERY_SCANS: Slots = Slots::new(2);
+
+pub(super) fn with_discovery_slot<T>(scan: impl FnOnce() -> T) -> T {
+    let _slot = DISCOVERY_SCANS.acquire();
+    scan()
+}
 
 /// Holds one of the `MAX_PARALLEL_DECODES` slots while alive.
 struct DecodeSlot;
