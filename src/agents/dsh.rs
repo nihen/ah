@@ -81,7 +81,11 @@ fn has_prompt_streamed(path: &Path) -> bool {
     let Some(data) = mmap_file(path) else {
         return false;
     };
-    let holds_prompt = |text: &[u8]| super::common::jsonl_lines(text).any(prompt_event_has_text);
+    let holds_prompt = |text: &[u8]| {
+        super::common::jsonl_lines(text)
+            .filter(|line| may_be_read(line))
+            .any(prompt_event_has_text)
+    };
     if !is_compressed(path) {
         return holds_prompt(&data[..data.len().min(MAX_PROMPT_SCAN_BYTES as usize)]);
     }
@@ -158,6 +162,8 @@ struct PromptEvent {
     data: Option<PromptData>,
 }
 
+/// Whether the event on `line` is a prompt with text, as `messages_of`
+/// would find it, reading only the fields that tell.
 fn prompt_event_has_text(line: &[u8]) -> bool {
     let Ok(event) = serde_json::from_slice::<PromptEvent>(line) else {
         return false;
@@ -1052,16 +1058,16 @@ mod tests {
         std::fs::write(&path, data).unwrap();
         assert!(has_prompt(&path));
     }
-}
 
-#[test]
-fn prompt_detection_skips_unrelated_large_json_arrays() {
-    let ignored = "0,".repeat(100_000) + "0";
-    let line = format!(
-        r#"{{"type":"user/message","data":{{"source":{{"kind":"user"}},"ignored":[{}],"content":[{{"type":"text","text":"hello"}}]}}}}"#,
-        ignored
-    );
-    assert!(prompt_event_has_text(line.as_bytes()));
-    let line = line.replace("\"kind\":\"user\"", "\"kind\":\"runtime\"");
-    assert!(!prompt_event_has_text(line.as_bytes()));
+    #[test]
+    fn prompt_detection_skips_unrelated_large_json_arrays() {
+        let ignored = "0,".repeat(100_000) + "0";
+        let line = format!(
+            r#"{{"type":"user/message","data":{{"source":{{"kind":"user"}},"ignored":[{}],"content":[{{"type":"text","text":"hello"}}]}}}}"#,
+            ignored
+        );
+        assert!(prompt_event_has_text(line.as_bytes()));
+        let line = line.replace("\"kind\":\"user\"", "\"kind\":\"runtime\"");
+        assert!(!prompt_event_has_text(line.as_bytes()));
+    }
 }
