@@ -122,7 +122,10 @@ fn private_catalog_dir() -> std::io::Result<tempfile::TempDir> {
 fn catalog_snapshot_directory_is_private() {
     use std::os::unix::fs::PermissionsExt;
     let dir = private_catalog_dir().unwrap();
-    assert_eq!(fs::metadata(dir.path()).unwrap().permissions().mode() & 0o077, 0);
+    assert_eq!(
+        fs::metadata(dir.path()).unwrap().permissions().mode() & 0o077,
+        0
+    );
 }
 
 fn read_app_threads(db: &Path, host: &str) -> Option<Vec<AppThread>> {
