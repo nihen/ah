@@ -1,4 +1,5 @@
 use super::entries::{RecordVisitor, SearchKind as K, TypedVisitor};
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -38,7 +39,10 @@ const CHAT_MARKS: [&[u8]; 2] = [
 /// The first source of the main chat; a subagent forked from it starts with
 /// the same items and is told it is one.
 const ONBOARDING: &[u8] = br#""source":"runtime.onboarding""#;
-const SUBAGENT_NOTICE: &[u8] = b"[Subagent Context] You are running as a subagent";
+/// The opening of the prompt a subagent is started with. Anchored to the
+/// `text` key so that a chat which merely quotes the notice (a tool output
+/// that shows a subagent's file has its quotes escaped) is not taken for one.
+const SUBAGENT_NOTICE: &[u8] = br#""text":"[Subagent Context] You are running as a subagent"#;
 
 /// The item of an `item` record.
 fn item(val: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -58,18 +62,39 @@ fn str_of<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     val.get(key)?.as_str()
 }
 
-/// The text of a message item: `text`, or the first text part of
-/// `message_parts` (the other parts are attached files).
-fn message_text(item: &serde_json::Value) -> Option<&str> {
-    match str_of(item, "type")? {
-        "message" => str_of(item, "text"),
-        "message_parts" => item.get("parts")?.as_array()?.iter().find_map(|part| {
-            (str_of(part, "type") == Some("text"))
-                .then(|| str_of(part, "text"))
-                .flatten()
-        }),
-        _ => None,
-    }
+/// The texts of a message item: `text`, or the text parts of
+/// `message_parts` (the other parts are attached files). The runtime writes
+/// a prompt of its own as several parts: a notice, then the task.
+fn message_texts(item: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let (text, parts) = match str_of(item, "type") {
+        Some("message") => (str_of(item, "text"), None),
+        Some("message_parts") => (None, item.get("parts").and_then(|parts| parts.as_array())),
+        _ => (None, None),
+    };
+    text.into_iter().chain(
+        parts
+            .into_iter()
+            .flatten()
+            .filter(|part| str_of(part, "type") == Some("text"))
+            .filter_map(|part| str_of(part, "text"))
+            .filter(|text| !text.trim().is_empty()),
+    )
+}
+
+/// The text of a message item, its text parts separated by a blank line.
+fn message_text(item: &serde_json::Value) -> Option<Cow<'_, str>> {
+    let mut texts = message_texts(item);
+    let first = texts.next()?;
+    Some(match texts.next() {
+        None => Cow::Borrowed(first),
+        Some(second) => Cow::Owned(
+            [first, second]
+                .into_iter()
+                .chain(texts)
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        ),
+    })
 }
 
 #[derive(Deserialize)]
@@ -134,7 +159,7 @@ impl MusePlugin {
                     Some("assistant") => K::Assistant,
                     _ => return true,
                 };
-                message_text(item).is_none_or(|text| visit(kind, text))
+                message_texts(item).all(|text| visit(kind, text))
             }
             Some("commentary_text") => {
                 str_of(item, "text").is_none_or(|text| visit(K::Assistant, text))
@@ -209,7 +234,7 @@ impl AgentPlugin for MusePlugin {
         };
         let time = val.get("created_at");
         let text = match str_of(item, "type") {
-            Some("commentary_text") => str_of(item, "text"),
+            Some("commentary_text") => str_of(item, "text").map(Cow::Borrowed),
             _ => message_text(item),
         };
         let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
@@ -217,10 +242,11 @@ impl AgentPlugin for MusePlugin {
         };
         match (str_of(item, "type"), role(val, item)) {
             (Some("message" | "message_parts"), Some("user")) => {
-                vec![Message::user(text.to_string()).at(time)]
+                vec![Message::user(text.into_owned()).at(time)]
             }
-            (Some("message"), Some("assistant")) | (Some("commentary_text"), _) => {
-                vec![Message::assistant(text.to_string()).at(time)]
+            (Some("message" | "message_parts"), Some("assistant"))
+            | (Some("commentary_text"), _) => {
+                vec![Message::assistant(text.into_owned()).at(time)]
             }
             _ => Vec::new(),
         }
@@ -362,6 +388,47 @@ mod tests {
     }
 
     #[test]
+    fn the_main_chat_keeps_what_precedes_its_record_of_a_fork() {
+        let got = messages(&[
+            HEADER,
+            r#"{"type":"item","seq":7,"source":"runtime","item":{"type":"message","role":"user","text":"before the fork"},"created_at":"2026-11-21T10:43:52.000000000+00:00"}"#,
+            r#"{"type":"item","seq":8,"source":"runtime.side_chat_main","item":{"type":"message","role":"developer","text":"a side chat was forked"},"created_at":"2026-11-21T10:43:53.000000000+00:00"}"#,
+            r#"{"type":"item","seq":9,"source":"runtime","item":{"type":"message","role":"user","text":"after the fork"},"created_at":"2026-11-21T10:43:54.000000000+00:00"}"#,
+        ]);
+        assert_eq!(
+            got.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(),
+            ["before the fork", "after the fork"]
+        );
+    }
+
+    #[test]
+    fn every_text_part_of_a_message_is_read() {
+        let lines = [
+            HEADER,
+            r#"{"type":"item","seq":1,"source":"runtime","item":{"type":"message_parts","role":"user","parts":[{"type":"text","text":" "},{"type":"text","text":"the notice"},{"type":"file_ref","path":"a.png"},{"type":"text","text":"the task"}]},"created_at":"2026-11-21T10:43:52.000000000+00:00"}"#,
+            r#"{"type":"item","seq":2,"source":"runtime","item":{"type":"message_parts","role":"assistant","parts":[{"type":"text","text":"done"}]},"created_at":"2026-11-21T10:43:53.000000000+00:00"}"#,
+        ];
+        let got = messages(&lines);
+        assert_eq!(
+            got.iter().map(|m| (m.0, m.1.as_str())).collect::<Vec<_>>(),
+            [
+                (MessageRole::User, "the notice\n\nthe task"),
+                (MessageRole::Assistant, "done"),
+            ]
+        );
+        let mut texts = Vec::new();
+        PLUGIN.iter_search_texts_from_bytes(
+            Path::new("x.jsonl"),
+            lines.join("\n").as_bytes(),
+            &mut |text| {
+                texts.push(text.to_string());
+                true
+            },
+        );
+        assert_eq!(texts, ["the notice", "the task", "done"]);
+    }
+
+    #[test]
     fn only_chats_with_the_person_are_not_subagents() {
         let user = |source: &str, extra: &str, text: &str| {
             format!(
@@ -385,6 +452,13 @@ mod tests {
             "",
             "[Subagent Context] You are running as a subagent (depth 1/2)"
         )));
+        // a chat that shows a subagent's prompt (in a tool output) is still a chat
+        let quoting = r#"{"type":"item","seq":1,"source":"runtime","item":{"type":"function_call_output","call_id":"c","output":"{\"text\":\"[Subagent Context] You are running as a subagent (depth 1/2)\"}"},"created_at":"2026-11-21T10:43:53.000000000+00:00"}"#;
+        assert!(MusePlugin::is_chat(
+            [HEADER, &user("runtime.chats", "", "hello"), quoting]
+                .join("\n")
+                .as_bytes()
+        ));
         // text that names a mark is not one: quotes inside a string are escaped
         assert!(!chat(user(
             "runtime",

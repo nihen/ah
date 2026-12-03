@@ -23,6 +23,12 @@ pub static PLUGIN: GrokBotPlugin = GrokBotPlugin;
 /// gaps. The transcript itself is kept on the server.
 pub struct GrokBotPlugin;
 
+/// The rows that are messages. The table declares these columns, but a row
+/// of another shape (a later version of the index, a damaged copy) is left
+/// out rather than failing the bots beside it.
+const IS_MESSAGE: &str = "typeof(agent_id) = 'text' AND typeof(role) = 'text' \
+     AND typeof(body) = 'text' AND typeof(timestamp_ms) = 'integer'";
+
 /// Split a virtual session path into (database path, agent id).
 fn split_virtual_path(path: &Path) -> Option<(&Path, &str)> {
     let id = path.file_name()?.to_str()?;
@@ -33,10 +39,10 @@ fn split_virtual_path(path: &Path) -> Option<(&Path, &str)> {
 /// One line per message, in the order of the chat:
 /// `{"role":…,"text":…,"time":<ms>}`.
 fn export(conn: &Connection, id: &str) -> rusqlite::Result<Vec<u8>> {
-    let mut stmt = conn.prepare(
-        "SELECT role, body, timestamp_ms FROM messages WHERE agent_id = ?1 \
-         ORDER BY seq IS NULL, seq, timestamp_ms, id",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT role, body, timestamp_ms FROM messages WHERE agent_id = ?1 AND {IS_MESSAGE} \
+         ORDER BY seq IS NULL, seq, timestamp_ms, id"
+    ))?;
     let mut rows = stmt.query([id])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -59,7 +65,10 @@ fn span(path: &Path) -> Option<(i64, i64)> {
     let (db, id) = split_virtual_path(path)?;
     with_connection(db, |conn| {
         conn.query_row(
-            "SELECT min(timestamp_ms), max(timestamp_ms) FROM messages WHERE agent_id = ?1",
+            &format!(
+                "SELECT min(timestamp_ms), max(timestamp_ms) FROM messages \
+                 WHERE agent_id = ?1 AND {IS_MESSAGE}"
+            ),
             [id],
             |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
         )
@@ -114,17 +123,22 @@ impl AgentPlugin for GrokBotPlugin {
 
     fn expand_sessions(&self, file: &Path) -> Option<Vec<(PathBuf, SystemTime)>> {
         let rows = with_connection(file, |conn| {
-            conn.prepare("SELECT agent_id, max(timestamp_ms) FROM messages GROUP BY agent_id")?
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()
+            conn.prepare(&format!(
+                "SELECT agent_id, max(timestamp_ms) FROM messages WHERE {IS_MESSAGE} \
+                 GROUP BY agent_id"
+            ))?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
         })
         .map_err(|e| warn_once_as("grokbot", file, &e))
         .unwrap_or_default();
         Some(
             rows.into_iter()
-                .filter(|(id, _)| !id.is_empty() && !id.contains(['/', '\\']))
+                .filter(|(id, _)| {
+                    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\'])
+                })
                 .map(|(id, last)| (file.join(id), millis_to_system_time(last)))
                 .collect(),
         )
@@ -296,5 +310,33 @@ mod tests {
             Some(millis_to_system_time(1795257832000))
         );
         assert!(PLUGIN.session_bytes(&db.join("no-such-bot")).is_none());
+    }
+
+    #[test]
+    fn rows_that_are_not_messages_are_left_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("search-index.db");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY, agent_id, entry_id, role, \
+                   timestamp_ms, body, seq, in_main_chat);
+                 INSERT INTO messages VALUES
+                   (1, 'bot-a', 't0u', 'user', 1795257832000, 'plan the trip', 3, 1),
+                   (2, 'bot-a', 't0s', 'assistant', 1795257834000, NULL, 4, 1),
+                   (3, 'bot-a', 't1u', 'user', 'soon', 'no time', 5, 1),
+                   (4, NULL, 't0u', 'user', 1795257900000, 'whose', 3, 1),
+                   (5, '..', 't0u', 'user', 1795257900000, 'not a name', 3, 1);",
+            )
+            .unwrap();
+        assert_eq!(
+            PLUGIN.expand_sessions(&db).unwrap(),
+            [(db.join("bot-a"), millis_to_system_time(1795257832000))]
+        );
+        let bytes = PLUGIN.session_bytes(&db.join("bot-a")).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            "{\"role\":\"user\",\"text\":\"plan the trip\",\"time\":1795257832000}\n"
+        );
     }
 }

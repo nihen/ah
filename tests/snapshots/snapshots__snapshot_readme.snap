@@ -991,26 +991,32 @@ ah log -A -q "deploy"              # search across local + all remotes
 
 A personal agent runs on a computer of its own, and its history stays there. `ah` reads files, so the history must be copied to the computer where you run `ah`. The agent's computer is not one you log in to, but the agent has a shell there and can reach your computer, so you ask the agent to make the copy.
 
-1. **Let the agent reach your computer over SSH.** Both agents can join a [Tailscale](https://tailscale.com/) network; ask the agent to join yours, then add the public key it gives you to `~/.ssh/authorized_keys` on your computer. The key lets the agent run any command as you, so restrict it to the agent's address (`from="100.x.y.z"` before the key) and give it to an agent you already trust with your accounts.
+1. **Make a directory for the copy**, readable only by you: `mkdir -m 700 ~/.muse` or `mkdir -m 700 ~/.grokbot`. The history holds everything you told the agent.
 
-2. **Make a directory for the copy**, readable only by you: `mkdir -m 700 ~/.muse` or `mkdir -m 700 ~/.grokbot`. The history holds everything you told the agent.
+2. **Let the agent write to that directory over SSH, and do nothing else.** Both agents can join a [Tailscale](https://tailscale.com/) network; ask the agent to join yours and to give you a public key. A key in `~/.ssh/authorized_keys` can run any command as you unless it is confined, so add it with these options before it (one line; `100.x.y.z` is the agent's address):
 
-3. **Ask the agent to copy its history there, and to repeat it on a schedule.** Say which files, where to, and that nothing is to be deleted. The files are these.
+   ```
+   command="rrsync -wo -no-del ~/.muse",restrict,from="100.x.y.z" ssh-ed25519 AAAA...
+   ```
+
+   `rrsync` is part of the rsync distribution. With `-wo -no-del` the key can only send files into that directory with `rsync`: it gets no shell, cannot read or delete what is there, and cannot reach outside it. `restrict` turns off forwarding and terminals, and `from=` refuses the key from any other address.
+
+3. **Ask the agent to copy its history there, and to repeat it on a schedule.** Say which files and where to. The files are these.
 
    | Agent | Files on the agent's computer | Copy to |
    |-------|-------------------------------|---------|
    | Muse | `~/agents/agent-*/sessions/*.jsonl` and `sessions.json` beside each | `~/.muse/agents/`, keeping the directories |
    | Grok Bot | `~/sand-data/search-index.db`, and `~/sand-data/agents/*/profile.json` | `~/.grokbot/`, keeping the directories |
 
-   For Muse, one `rsync` does it (`you@your-computer` is your login):
+   For Muse, one `rsync` does it (`you@your-computer` is your login; the destination is relative to the directory the key is confined to):
 
    ```sh
    rsync -a --prune-empty-dirs --include='*/' --include='sessions/*.jsonl' \
      --include='sessions/sessions.json' --exclude='*' \
-     ~/agents/ you@your-computer:.muse/agents/
+     ~/agents/ you@your-computer:agents/
    ```
 
-   Grok Bot's index is a SQLite database in use, so it must be copied with SQLite's backup (`sqlite3 search-index.db ".backup copy.db"`, or `sqlite3.Connection.backup` in Python), not with `cp`; then the copy and the `profile.json` files are sent with `rsync` or `scp`.
+   Grok Bot's index is a SQLite database in use, so it must be copied with SQLite's backup (`sqlite3 search-index.db ".backup copy.db"`, or `sqlite3.Connection.backup` in Python), not with `cp`; then the copy and the `profile.json` files are sent with `rsync`.
 
    Use the agent's own scheduler for the repeat (Muse's cron jobs, Grok Bot's routines): a loop or a crontab on the agent's computer may not survive a restart of that computer. Every 15 minutes is enough. Ask the agent to report failures only.
 
