@@ -820,6 +820,21 @@ mod tests {
                 ],
             ),
         ));
+        cases.push((
+            "muse",
+            write(
+                "0192-muse.jsonl",
+                &[
+                    r#"{"type":"session_header","version":1,"session_id":"0192-muse","agent_id":"0192-muse","created_at":"2026-11-21T10:43:51.669000000+00:00"}"#,
+                    r#"{"type":"item","seq":0,"source":"runtime","item":{"type":"message","role":"developer","text":"injected-instructions"},"created_at":"2026-11-21T10:43:52.000000000+00:00"}"#,
+                    r#"{"type":"item","seq":1,"source":"runtime","item":{"type":"message","role":"user","text":"fix the auth \u4fee\u6b63"},"created_at":"2026-11-21T10:43:52.000000000+00:00"}"#,
+                    r#"{"type":"item","seq":2,"source":"runtime","item":{"type":"function_call","call_id":"call_id_m","name":"bash","arguments":"{\"command\":\"echo tool-arg-needle\"}"},"created_at":"2026-11-21T10:43:53.000000000+00:00"}"#,
+                    r#"{"type":"item","seq":3,"source":"runtime","item":{"type":"function_call_output","call_id":"call_id_m","output":"tool-out-needle","success":true},"created_at":"2026-11-21T10:43:54.000000000+00:00"}"#,
+                    r#"{"type":"item","seq":4,"source":"runtime","item":{"type":"commentary_text","text":"the redis cache"},"created_at":"2026-11-21T10:43:55.000000000+00:00"}"#,
+                    r#"{"type":"item","seq":5,"source":"runtime","item":{"type":"message","role":"assistant","text":"dark mode done"},"created_at":"2026-11-21T10:43:56.000000000+00:00"}"#,
+                ],
+            ),
+        ));
         let agy = tmp.join("agy.jsonl");
         std::fs::write(
             &agy,

@@ -691,7 +691,7 @@ mod tests {
         // Without ~/.ahrc, should return built-in defaults
         let home = PathBuf::from("/nonexistent/home");
         let (agents, remotes, _) = load_config(&home);
-        assert_eq!(agents.len(), 10);
+        assert_eq!(agents.len(), 12);
         assert_eq!(agents[0].id, "claude");
         assert_eq!(agents[1].id, "codex");
         assert!(!agents[0].disabled);

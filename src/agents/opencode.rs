@@ -236,13 +236,18 @@ static WARNED: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
 fn warn_once(db: &Path, err: &str) {
+    warn_once_as("opencode", db, err);
+}
+
+/// Report an unreadable database of `agent` on stderr, once per database.
+pub(super) fn warn_once_as(agent: &str, db: &Path, err: &str) {
     if let Ok(mut warned) = WARNED.lock()
         && warned.insert(db.to_path_buf())
     {
         // A failing stderr must not abort the listing.
         let _ = writeln!(
             std::io::stderr(),
-            "ah: opencode: cannot read {}: {}",
+            "ah: {agent}: cannot read {}: {}",
             crate::output::sanitize_for_display(&db.to_string_lossy()),
             crate::output::sanitize_for_display(err)
         );
@@ -253,7 +258,7 @@ fn warn_once(db: &Path, err: &str) {
 /// times past jiff's range as its end.
 const MAX_MILLIS: i64 = 253_402_300_799_000;
 
-fn millis_to_system_time(ms: i64) -> SystemTime {
+pub(super) fn millis_to_system_time(ms: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms.clamp(0, MAX_MILLIS) as u64)
 }
 
@@ -322,7 +327,7 @@ fn open_read_only(db: &Path) -> Result<CachedConnection, String> {
 /// Run `f` with a read-only connection to `db`, cached per thread. An
 /// immutable connection is reopened when the file changed since it was
 /// opened (e.g. opencode started writing, or a picker stayed open).
-fn with_connection<T>(
+pub(super) fn with_connection<T>(
     db: &Path,
     f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
 ) -> Result<T, String> {

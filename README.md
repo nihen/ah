@@ -2,7 +2,7 @@
 
 **A**gent **H**istory — search, inspect, and resume coding-agent sessions from a single CLI.
 
-`ah` discovers session files from [Claude Code](https://claude.ai/), [Codex](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli), [Cursor](https://cursor.com/), [GitHub Copilot CLI](https://docs.github.com/en/copilot/github-copilot-in-the-cli), [Antigravity CLI](https://antigravity.google/) (`agy`), [Grok CLI](https://x.ai/) (`grok`), [opencode](https://opencode.ai/) (`opencode`), [Pi](https://github.com/earendil-works/pi) (`pi`), and [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`). It works with zero config, defaults to the current directory, and gives you one place to search, inspect, and resume past work.
+`ah` discovers session files from [Claude Code](https://claude.ai/), [Codex](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli), [Cursor](https://cursor.com/), [GitHub Copilot CLI](https://docs.github.com/en/copilot/github-copilot-in-the-cli), [Antigravity CLI](https://antigravity.google/) (`agy`), [Grok CLI](https://x.ai/) (`grok`), [opencode](https://opencode.ai/) (`opencode`), [Pi](https://github.com/earendil-works/pi) (`pi`), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`), [Muse](https://www.meta.ai/) (`muse`), and [Grok Bot](https://x.ai/) (`grokbot`). It works with zero config, defaults to the current directory, and gives you one place to search, inspect, and resume past work.
 
 Read-only by default. `ah` works directly on agent session files, lets you search and inspect them, and only executes when you explicitly run `resume`.
 
@@ -298,12 +298,18 @@ A prompt counts on the local day it was sent, and a session counts when it has a
 | opencode | ✓ | ✓ | ✓ | ✓ | ✓³ | ✓ | ✓ |
 | Pi | ✓ | ✓ | ✓ | ✓ | | ✓ | ✓ |
 | DeepSeek Harness (dsh) | ✓ | ✓ | ✓ | ✓² | ✓¹ | ✓ | ✓ |
+| Muse | ✓ | ✓ | ✓ | | | | ✓ |
+| Grok Bot | ✓ | △⁴ | △⁴ | | | | |
 
 Running detection reads each agent's own bookkeeping: Claude's `sessions/<pid>.json` (checking `procStart` so a reused PID is not reported), Grok's `active_sessions.json`, Copilot's `session-state/<id>/inuse.<pid>.lock`, Codex's `thread-writer-locks/<id>.lock`, Antigravity's `presence/<id>.lock`, DeepSeek Harness's `sessions/--<cwd>--/<id>/session.lock`, and the SQLite connection cursor-agent keeps open on a chat's `store.db`. ¹ Codex, Antigravity, Cursor and DeepSeek Harness are detected on Linux only, from the kernel lock table (`/proc/locks`); the PID is the lock holder (for the Codex TUI, the Codex app-server). ³ opencode 2 only: a session counts as running while a turn is in progress in its service (`time_busy` / `time_idle` in `session_v2`, with the service alive), or, on Linux, while a client started with `--session <id>` is alive. An idle TUI that picked its session itself is not detected. Gemini and Pi leave no record of the session a live process has open, so they are not detected. Running detection needs a PID liveness check, which is not implemented on Windows.
 
 The `model` field is the model that answered last in a session, and `models` (`-o models`) lists every model that answered, comma-separated in first-use order. For Copilot these are the models that actually answered, not the `auto` selection; for older Copilot logs whose replies name no model, `model` falls back to the last model in the session's usage metrics. Both are empty when the session records no model (e.g. older Codex and Grok logs, or a session with no reply). `model` is a default column, and on a TTY `ah log` shows it as a `Model:` line, omitted when empty.
 
 The `prompt_times` field (`-o prompt_times`) is a JSON array with the time of each user prompt in Unix seconds, read from the session's own records rather than from file times. An entry is `null` when the agent records no time for that prompt (Cursor, and Grok prompts that `updates.jsonl` does not log).
+
+Muse and Grok Bot keep their history on the agent's own computer, not on yours; see [Personal agents](#personal-agents-muse-grok-bot) for how to bring it over.
+
+⁴ Grok Bot: the text of what was said, from the search index on the bot's computer; tool calls are not in it.
 
 ² DeepSeek Harness resume requires the optional `[cloud.dsh]` SDK helper and a recorded provider/model.
 
@@ -920,7 +926,7 @@ ah_path = "/usr/local/bin/ah"      # path to ah binary on remote (optional, defa
 |-------|----------|-------------|
 | `disabled` | No | Set to `true` to hide this agent from all commands |
 | `extra_patterns` | No | Additional glob patterns to scan (built-in agents only) |
-| `plugin` | Yes* | Parser to use: `claude`, `codex`, `gemini`, `copilot`, `cursor`, `agy`, `grok`, `opencode`, `pi`, `dsh` (*required for custom agents) |
+| `plugin` | Yes* | Parser to use: `claude`, `codex`, `gemini`, `copilot`, `cursor`, `agy`, `grok`, `opencode`, `pi`, `dsh`, `muse`, `grokbot` (*required for custom agents) |
 | `file_patterns` | Yes* | Glob patterns for session files (*required for custom agents) |
 
 All glob patterns must start with `~/` or `/` (absolute paths only). `~` is expanded to the home directory.
@@ -949,7 +955,7 @@ plugin = "claude"
 file_patterns = ["~/.mybot/sessions/*.jsonl"]
 ```
 
-The `plugin` field tells `ah` how to parse the session files. Available plugins: `claude`, `codex`, `gemini`, `copilot`, `cursor`, `agy`, `grok`, `opencode`, `pi`, `dsh`.
+The `plugin` field tells `ah` how to parse the session files. Available plugins: `claude`, `codex`, `gemini`, `copilot`, `cursor`, `agy`, `grok`, `opencode`, `pi`, `dsh`, `muse`, `grokbot`.
 
 ### Remote hosts
 
@@ -977,6 +983,51 @@ ah log -A                          # include all configured remotes
 ah log -A -q "deploy"              # search across local + all remotes
 ```
 
+### Personal agents (Muse, Grok Bot)
+
+A personal agent runs on a computer of its own, and its history stays there. `ah` reads files, so the history must be copied to the computer where you run `ah`. The agent's computer is not one you log in to, but the agent has a shell there and can reach your computer, so you ask the agent to make the copy.
+
+1. **Make a directory for the copy, inside one that only you can read**: `mkdir -m 700 ~/.muse && mkdir ~/.muse/copy` (or `~/.grokbot` and `~/.grokbot/copy`). The history holds everything you told the agent. The agent will write into `copy` and can change that directory's permissions, but not those of the directory above it, which keeps the history from other users of your computer.
+
+2. **Let the agent write to that directory over SSH, and do nothing else.** Both agents can join a [Tailscale](https://tailscale.com/) network; ask the agent to join yours and to give you a public key. A key in `~/.ssh/authorized_keys` can run any command as you unless it is confined, so add it with these options before it (one line; `100.x.y.z` is the agent's address):
+
+   ```
+   command="rrsync -wo -munge -no-del ~/.muse/copy",restrict,from="100.x.y.z" ssh-ed25519 AAAA...
+   ```
+
+   `rrsync` is part of the rsync distribution. With these options the key can only send files into that directory with `rsync`: it gets no shell, cannot read the directory, and cannot reach outside it (`-munge` disarms any symbolic link it sends, so `ah` does not follow one). It can still add and replace files there, and fill the disk. `restrict` turns off forwarding and terminals, and `from=` refuses the key from any other address.
+
+3. **Ask the agent to copy its history there, and to repeat it on a schedule.** Say which files and where to. The files are these.
+
+   | Agent | Files on the agent's computer | Copy to |
+   |-------|-------------------------------|---------|
+   | Muse | `~/agents/agent-*/sessions/*.jsonl` and `sessions.json` beside each | `~/.muse/copy/agents/`, keeping the directories |
+   | Grok Bot | `~/sand-data/search-index.db`, and `~/sand-data/agents/*/profile.json` | `~/.grokbot/copy/`, keeping the directories |
+
+   For Muse, one `rsync` does it (`you@your-computer` is your login; the destination is relative to the directory the key is confined to):
+
+   ```sh
+   rsync -a --prune-empty-dirs --include='*/' --include='sessions/*.jsonl' \
+     --include='sessions/sessions.json' --exclude='*' \
+     ~/agents/ you@your-computer:agents/
+   ```
+
+   Grok Bot's index is a SQLite database in use, so it must be copied with SQLite's backup (`sqlite3 search-index.db ".backup copy.db"`, or `sqlite3.Connection.backup` in Python), not with `cp`; then the copy and the `profile.json` files are sent with `rsync`.
+
+   Use the agent's own scheduler for the repeat (Muse's cron jobs, Grok Bot's routines): a loop or a crontab on the agent's computer may not survive a restart of that computer. Every 15 minutes is enough. Ask the agent to report failures only.
+
+4. **Tell `ah` where the copy is**, in `~/.ahrc`:
+
+   ```toml
+   [agents.muse]
+   extra_patterns = ["~/.muse/copy/agents/agent-*/sessions/*.jsonl"]
+
+   [agents.grokbot]
+   extra_patterns = ["~/.grokbot/copy/search-index.db"]
+   ```
+
+`ah -a log --agent muse` (or `grokbot`) then lists the chats. A copy is as old as its last run, and `ah` shows it as local history: nothing in the listing says it came from another computer except the agent's name.
+
 ### Environment variables
 
 Each built-in agent respects the environment variable its CLI uses to relocate session storage:
@@ -993,10 +1044,16 @@ Each built-in agent respects the environment variable its CLI uses to relocate s
 | opencode | `opencode/opencode*.db` (SQLite) | `XDG_DATA_HOME` | `~/.local/share` |
 | Pi | `sessions/*/*.jsonl`, and `*.jsonl` in `PI_CODING_AGENT_SESSION_DIR` | `PI_CODING_AGENT_DIR` | `~/.pi/agent` |
 | DeepSeek Harness (dsh) | `sessions/*/*/session*.jsonl.zstd` (and uncompressed `.jsonl`) | `DSH_HOME` | `~/.dsh` |
+| Muse | `agent-*/sessions/*.jsonl` | — | `~/agents` |
+| Grok Bot | `search-index.db` (SQLite) | — | `~/sand-data` |
 
 Codex can replace a rollout untouched for a week with a Zstandard-compressed copy (`rollout-*.jsonl.zst`). `ah` lists, searches, and shows these like plain rollouts. It decodes them as a stream, one line at a time, so memory use does not grow with the size of a rollout; only a `--raw-search` whose matches may span lines (a query with anchors or one that can match a newline) decodes a rollout whole, one rollout at a time and up to 2 GiB of text (a larger one does not match such a query). A line longer than 64 MiB in a compressed rollout is skipped by search and listing, along with any model it names; `show --raw` prints it. Finding the models of a rollout reads all of it, so the models of compressed rollouts, which Codex no longer appends to, are kept in `ah/codex-zst-models-v1.tsv` under the user cache directory (`~/.cache` or `$XDG_CACHE_HOME`, `~/Library/Caches` on macOS) until a rollout's size or modification time changes. The cache is used only in a directory no other user can write to. When both copies of a rollout exist, the plain one is listed.
 
 DeepSeek Harness compresses its session logs with Zstandard by default; `ah` decodes them in memory, and `ah show --raw` prints the decoded log. Its shipped profiles have no command that reopens a session interactively, so `ah resume` is not available for it. A session in which nothing was asked (the harness writes one whenever its UI is opened) is not listed.
+
+Muse keeps its sessions on the agent's own computer, in the home directory of its user, so `ah` finds them when it runs there. To read it on your own computer, keep a copy there (see [Personal agents](#personal-agents-muse-grok-bot)). A Muse session has no working directory: its project is `muse`, and it is listed only with `-a`. Muse writes one session per agent, for the chats with you and for every background run and subagent it starts, and does not record which is which. `ah` lists a session as a chat when it has records that only a chat has (the opening of the main chat, the notice of a side chat) and treats the others as subagents, shown with `--subagents`. A side chat begins with a copy of the main chat's latest messages; `ah` reads it from the notice that follows them. The agent's reasoning and the messages the runtime writes for it are not searched or shown.
+
+Grok Bot keeps its transcripts on the server. What its computer has is a search index of the text said to and by every bot of the account, and `ah` reads that: each bot's chat is one session under the virtual path `<db>/<agent id>`, titled with the bot's name (from `agents/<agent id>/profile.json` next to the index) and with the project `grokbot`. Tool calls are not in the index, and it holds only the messages the computer has fetched, so a chat can have gaps. Like Muse's, the index is on the bot's computer; keep a copy on yours to read it there (see [Personal agents](#personal-agents-muse-grok-bot)).
 
 opencode stores all sessions in one SQLite database. `ah` reads it read-only and lists each session under the virtual path `<db>/<session-id>`, which works with `ah show`, `ah resume`, and `-o path` like a regular session file. `ah show --raw` prints one JSON line per message: its `info` and `parts` for an opencode 1.x database, its `type` and `data` once opencode 2 has moved the sessions to its new tables.
 
@@ -1014,6 +1071,7 @@ Subagent sessions (started by another session, e.g. Claude's Task tool) are hidd
 | Grok | `summary.json` with `session_kind: subagent` | not recorded |
 | opencode | child sessions (`parent_id` column) | ✓ |
 | DeepSeek Harness | sessions whose header has `origin: subagent` or `parentSession` | ✓ |
+| Muse | sessions without the records of a chat with you (background runs and subagents) | not recorded |
 
 Run `ah list-agents` to see the full configuration including glob patterns and capabilities.
 
