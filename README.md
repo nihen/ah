@@ -992,10 +992,10 @@ A personal agent runs on a computer of its own, and its history stays there. `ah
 2. **Let the agent write to that directory over SSH, and do nothing else.** Both agents can join a [Tailscale](https://tailscale.com/) network; ask the agent to join yours and to give you a public key. A key in `~/.ssh/authorized_keys` can run any command as you unless it is confined, so add it with these options before it (one line; `100.x.y.z` is the agent's address):
 
    ```
-   command="rrsync -wo -no-del ~/.muse",restrict,from="100.x.y.z" ssh-ed25519 AAAA...
+   command="rrsync -wo -munge -no-del ~/.muse",restrict,from="100.x.y.z" ssh-ed25519 AAAA...
    ```
 
-   `rrsync` is part of the rsync distribution. With `-wo -no-del` the key can only send files into that directory with `rsync`: it gets no shell, cannot read or delete what is there, and cannot reach outside it. `restrict` turns off forwarding and terminals, and `from=` refuses the key from any other address.
+   `rrsync` is part of the rsync distribution. With these options the key can only send files into that directory with `rsync`: it gets no shell, cannot read the directory, and cannot reach outside it (`-munge` disarms any symbolic link it sends, so `ah` does not follow one). It can still add and replace files there, and fill the disk. `restrict` turns off forwarding and terminals, and `from=` refuses the key from any other address.
 
 3. **Ask the agent to copy its history there, and to repeat it on a schedule.** Say which files and where to. The files are these.
 
