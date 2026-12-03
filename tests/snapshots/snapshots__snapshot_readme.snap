@@ -991,12 +991,12 @@ ah log -A -q "deploy"              # search across local + all remotes
 
 A personal agent runs on a computer of its own, and its history stays there. `ah` reads files, so the history must be copied to the computer where you run `ah`. The agent's computer is not one you log in to, but the agent has a shell there and can reach your computer, so you ask the agent to make the copy.
 
-1. **Make a directory for the copy**, readable only by you: `mkdir -m 700 ~/.muse` or `mkdir -m 700 ~/.grokbot`. The history holds everything you told the agent.
+1. **Make a directory for the copy, inside one that only you can read**: `mkdir -m 700 ~/.muse && mkdir ~/.muse/copy` (or `~/.grokbot` and `~/.grokbot/copy`). The history holds everything you told the agent. The agent will write into `copy` and can change that directory's permissions, but not those of the directory above it, which keeps the history from other users of your computer.
 
 2. **Let the agent write to that directory over SSH, and do nothing else.** Both agents can join a [Tailscale](https://tailscale.com/) network; ask the agent to join yours and to give you a public key. A key in `~/.ssh/authorized_keys` can run any command as you unless it is confined, so add it with these options before it (one line; `100.x.y.z` is the agent's address):
 
    ```
-   command="rrsync -wo -munge -no-del ~/.muse",restrict,from="100.x.y.z" ssh-ed25519 AAAA...
+   command="rrsync -wo -munge -no-del ~/.muse/copy",restrict,from="100.x.y.z" ssh-ed25519 AAAA...
    ```
 
    `rrsync` is part of the rsync distribution. With these options the key can only send files into that directory with `rsync`: it gets no shell, cannot read the directory, and cannot reach outside it (`-munge` disarms any symbolic link it sends, so `ah` does not follow one). It can still add and replace files there, and fill the disk. `restrict` turns off forwarding and terminals, and `from=` refuses the key from any other address.
@@ -1005,8 +1005,8 @@ A personal agent runs on a computer of its own, and its history stays there. `ah
 
    | Agent | Files on the agent's computer | Copy to |
    |-------|-------------------------------|---------|
-   | Muse | `~/agents/agent-*/sessions/*.jsonl` and `sessions.json` beside each | `~/.muse/agents/`, keeping the directories |
-   | Grok Bot | `~/sand-data/search-index.db`, and `~/sand-data/agents/*/profile.json` | `~/.grokbot/`, keeping the directories |
+   | Muse | `~/agents/agent-*/sessions/*.jsonl` and `sessions.json` beside each | `~/.muse/copy/agents/`, keeping the directories |
+   | Grok Bot | `~/sand-data/search-index.db`, and `~/sand-data/agents/*/profile.json` | `~/.grokbot/copy/`, keeping the directories |
 
    For Muse, one `rsync` does it (`you@your-computer` is your login; the destination is relative to the directory the key is confined to):
 
@@ -1024,10 +1024,10 @@ A personal agent runs on a computer of its own, and its history stays there. `ah
 
    ```toml
    [agents.muse]
-   extra_patterns = ["~/.muse/agents/agent-*/sessions/*.jsonl"]
+   extra_patterns = ["~/.muse/copy/agents/agent-*/sessions/*.jsonl"]
 
    [agents.grokbot]
-   extra_patterns = ["~/.grokbot/search-index.db"]
+   extra_patterns = ["~/.grokbot/copy/search-index.db"]
    ```
 
 `ah -a log --agent muse` (or `grokbot`) then lists the chats. A copy is as old as its last run, and `ah` shows it as local history: nothing in the listing says it came from another computer except the agent's name.
