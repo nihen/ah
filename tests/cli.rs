@@ -3031,6 +3031,72 @@ fn occurrence_search_reads_opencode_virtual_sessions() {
 }
 
 #[test]
+fn muse_chats_are_listed_and_background_runs_are_subagents() {
+    let tmp = TempDir::new().unwrap();
+    let home = fs::canonicalize(tmp.path()).unwrap();
+    let write = |id: &str, lines: &[&str]| {
+        let dir = home.join(format!("agents/agent-{id}/sessions"));
+        fs::create_dir_all(&dir).unwrap();
+        let header = format!(
+            r#"{{"type":"session_header","version":1,"session_id":"{id}","agent_id":"{id}","created_at":"2026-11-21T10:43:51.669000000+00:00"}}"#
+        );
+        fs::write(
+            dir.join(format!("{id}.jsonl")),
+            [&[header.as_str()], lines].concat().join("\n") + "\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sessions.json"),
+            format!(
+                r#"{{"version":1,"sessions":[{{"session_id":"{id}","context_window_usage":{{"model_id":"some-model"}}}}]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    write(
+        "0192-main",
+        &[
+            r#"{"type":"item","seq":0,"source":"runtime.onboarding","item":{"type":"message","role":"user","text":"I have completed the app setup."},"created_at":"2026-11-21T10:43:52.000000000+00:00"}"#,
+            r#"{"type":"item","seq":1,"source":"runtime","item":{"type":"message","role":"user","text":"plan the trip"},"created_at":"2026-11-21T10:43:52.000000000+00:00"}"#,
+            r#"{"type":"item","seq":2,"source":"runtime","item":{"type":"function_call","call_id":"c1","name":"web_search","arguments":"{\"query\":\"ferry timetable\"}"},"created_at":"2026-11-21T10:43:53.000000000+00:00"}"#,
+            r#"{"type":"item","seq":3,"source":"runtime","item":{"type":"message","role":"assistant","text":"here is a plan"},"created_at":"2026-11-21T10:43:54.000000000+00:00"}"#,
+        ],
+    );
+    write(
+        "0192-feed",
+        &[
+            r#"{"type":"item","seq":0,"source":"runtime.feed","item":{"type":"message","role":"user","text":"write the feed"},"created_at":"2026-11-21T10:43:52.000000000+00:00"}"#,
+        ],
+    );
+    let fields = "agent,id,project,title,model,turns,prompt_times,created_at";
+
+    ah_opencode(&home)
+        .args(["log", "-a", "-o", fields])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(
+            "muse\t0192-main\tmuse\tplan the trip\tsome-model\t1\t[1795257832]\t2026-11-21 ",
+        ))
+        .stdout(predicate::str::contains("0192-feed").not());
+    ah_opencode(&home)
+        .args(["log", "-a", "--subagents", "-o", "id"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("0192-feed\n"));
+    // Tool calls are searched, and the session is found by id.
+    ah_opencode(&home)
+        .args(["log", "-a", "-q", "ferry timetable", "-o", "id"])
+        .assert()
+        .success()
+        .stdout("0192-main\n");
+    ah_opencode(&home)
+        .args(["show", "0192-main"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("here is a plan"));
+}
+
+#[test]
 fn pi_sessions_are_listed_shown_and_resumed() {
     let tmp = TempDir::new().unwrap();
     let home = fs::canonicalize(tmp.path()).unwrap();
