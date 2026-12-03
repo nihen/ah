@@ -16,6 +16,9 @@ const LINK: &str = "https://chatgpt.com/codex/tasks/";
 const MAX_BODY: u64 = 8 << 20;
 const INTERVAL: Duration = Duration::from_secs(60);
 const BUDGET: Duration = Duration::from_secs(1);
+/// What the tasks the list shows changed get once the list has answered. A
+/// task too large for [`BUDGET`] would otherwise fail on every run.
+const TASK_BUDGET: Duration = Duration::from_secs(3);
 const FOREGROUND_BUDGET: Duration = Duration::from_secs(8);
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const PAGE_SIZE: usize = 20;
@@ -28,6 +31,10 @@ struct Source {
     user: Option<String>,
     root: PathBuf,
     cache: PathBuf,
+    /// The name of this login's cache, and the one it had while it was
+    /// named after the login, if that is another.
+    name: String,
+    former: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -99,21 +106,66 @@ fn read_source() -> Result<Source, &'static str> {
     {
         return Err("unsupported Codex file login");
     }
-    let namespace = Sha256::new()
-        .chain_update(t.login_owner_id.as_bytes())
-        .chain_update([0])
-        .chain_update(t.account_id.as_bytes())
-        .finalize();
+    let user = t.id_token.as_deref().and_then(chatgpt_user_id);
+    let of_login = cache_name(&[&t.login_owner_id, &t.account_id]);
+    // Codex gives every login a new `login_owner_id`. The cache is named
+    // after who signed in, so that signing in again keeps it; the login names
+    // it only when it does not say who that is.
+    let name = match &user {
+        Some(user) => cache_name(&["user", &t.account_id, user]),
+        None => of_login.clone(),
+    };
     let root = home.join(".ah-codex-cloud");
-    let cache = root.join(crate::agents::common::hex(&namespace));
+    let former = (name != of_login).then_some(of_login);
+    let cache = settle(
+        &root,
+        root.join(&name),
+        former.as_ref().map(|former| root.join(former)),
+        may_contact_cloud(),
+    );
     Ok(Source {
-        user: t.id_token.as_deref().and_then(chatgpt_user_id),
+        user,
         access_token: t.access_token,
         account: t.account_id,
         owner: t.login_owner_id,
         root,
         cache,
+        name,
+        former,
     })
+}
+
+/// A cache directory's name: the digest of `parts`, which hold no NUL.
+fn cache_name(parts: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            digest.update([0]);
+        }
+        digest.update(part.as_bytes());
+    }
+    crate::agents::common::hex(&digest.finalize())
+}
+
+/// Where a login's cache is. It has its `present` name; the one the login
+/// filled under its `former` name is given that name first, if nothing has
+/// it and the former one is a private directory of the user. A run that
+/// must not `update` the cache reads the former one where it is.
+fn settle(root: &Path, present: PathBuf, former: Option<PathBuf>, update: bool) -> PathBuf {
+    let Some(former) = former else {
+        return present;
+    };
+    let free =
+        fs::symlink_metadata(&present).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if !(free && private_dir(root) && private_dir(&former)) {
+        return present;
+    }
+    if !update {
+        return former;
+    }
+    // Another run may have moved it first; either way it is at `present`.
+    let _ = fs::rename(&former, &present);
+    present
 }
 
 #[cfg(unix)]
@@ -550,8 +602,20 @@ fn refresh(force: bool, deadline: Instant) -> Result<(), &'static str> {
     write_stamp(&s.cache, ".last-attempt")?;
     let agent = http();
     let page: Page = get(&agent, s, "list?limit=20", deadline)?;
+    let deadline = task_deadline(force, deadline, Instant::now());
     refresh_page(s, page, deadline, |id| get(&agent, s, id, deadline))?;
     write_stamp(&s.cache, ".last-success")
+}
+
+/// When fetching the tasks of a list that answered at `listed` ends. The
+/// short budget of an ordinary run is for finding out whether the service
+/// answers at all; a refresh the person asked for has its own, longer one.
+fn task_deadline(force: bool, deadline: Instant, listed: Instant) -> Instant {
+    if force {
+        deadline
+    } else {
+        deadline.max(listed + TASK_BUDGET)
+    }
 }
 
 fn refresh_page(
@@ -681,7 +745,7 @@ pub fn fetch_missing(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
     const ID: &str = "task_e_e0000000000000000000000000000000";
     const NEW: &str = "task_e_f0000000000000000000000000000000";
@@ -709,6 +773,8 @@ mod tests {
             user: None,
             cache: root.join("example"),
             root,
+            name: "example".into(),
+            former: None,
         }
     }
 
@@ -809,5 +875,72 @@ mod tests {
         fs::create_dir(&s.root).unwrap();
         fs::set_permissions(&s.root, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(lock(&s).is_err());
+    }
+    #[test]
+    fn a_cache_is_named_after_the_user_when_the_login_says_who_it_is() {
+        let of_login = cache_name(&["owner", "account"]);
+        assert_eq!(
+            of_login,
+            crate::agents::common::hex(&Sha256::digest(b"owner\0account"))
+        );
+        let of_user = cache_name(&["user", "account", "someone"]);
+        assert_ne!(of_user, of_login);
+        assert_ne!(of_user, cache_name(&["user", "account", "another"]));
+        assert_ne!(of_user, cache_name(&["user", "other", "someone"]));
+    }
+
+    #[test]
+    fn only_a_private_cache_takes_the_present_name_and_only_where_none_has_it() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        let (present, former) = (root.join("present"), root.join("former"));
+        let private = |p: &Path| fs::DirBuilder::new().mode(0o700).create(p).unwrap();
+        let settle = |update| settle(&root, present.clone(), Some(former.clone()), update);
+        private(&root);
+        assert_eq!(super::settle(&root, present.clone(), None, true), present);
+
+        // Nothing has the former name.
+        assert_eq!(settle(true), present);
+        assert!(!present.exists());
+
+        // A cache that others could have written is left alone.
+        private(&former);
+        fs::write(former.join("kept"), "").unwrap();
+        fs::set_permissions(&former, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(settle(true), present);
+        assert!(former.exists() && !present.exists());
+
+        // So is a link to one.
+        let elsewhere = d.path().join("elsewhere");
+        fs::set_permissions(&former, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&former, &elsewhere).unwrap();
+        symlink(&elsewhere, &former).unwrap();
+        assert_eq!(settle(true), present);
+        assert!(!present.exists());
+        fs::remove_file(&former).unwrap();
+        fs::rename(&elsewhere, &former).unwrap();
+
+        // The present cache is never replaced.
+        private(&present);
+        assert_eq!(settle(true), present);
+        assert!(former.join("kept").exists() && !present.join("kept").exists());
+        fs::remove_dir(&present).unwrap();
+
+        // A run that must not update the cache reads it where it is.
+        assert_eq!(settle(false), former);
+        assert!(former.join("kept").exists() && !present.exists());
+
+        assert_eq!(settle(true), present);
+        assert!(present.join("kept").exists() && !former.exists());
+    }
+
+    #[test]
+    fn tasks_get_longer_than_the_list_unless_the_refresh_was_asked_for() {
+        let now = Instant::now();
+        let short = now + BUDGET;
+        assert_eq!(task_deadline(false, short, now), now + TASK_BUDGET);
+        assert_eq!(task_deadline(true, short, now), short);
+        let long = now + FOREGROUND_BUDGET;
+        assert_eq!(task_deadline(false, long, now), long);
     }
 }

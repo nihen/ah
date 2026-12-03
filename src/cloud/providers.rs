@@ -412,16 +412,22 @@ fn sources() -> &'static [Source] {
                     continue;
                 };
                 let Ok(login) = super::source() else { continue };
-                let Some(namespace) = login.cache.file_name() else {
-                    continue;
-                };
+                let cache = super::settle(
+                    &root,
+                    root.join(format!("{name}-{}", login.name)),
+                    login
+                        .former
+                        .as_ref()
+                        .map(|former| root.join(format!("{name}-{former}"))),
+                    super::may_contact_cloud(),
+                );
                 sources.push(Source {
                     kind: Kind::Codex,
                     endpoint: String::new(),
                     authorization: String::new(),
                     helper: Some(helper.clone()),
                     root: root.clone(),
-                    cache: root.join(format!("{name}-{}", namespace.to_string_lossy())),
+                    cache,
                 });
                 continue;
             }
