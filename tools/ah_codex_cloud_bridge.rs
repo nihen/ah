@@ -132,7 +132,10 @@ async fn main() -> color_eyre::Result<()> {
             .into_iter()
             .map(|r| {
                 let title = r.name.filter(|s| !s.is_empty()).unwrap_or(r.preview);
-                json!({"id":r.id,"name":title,"created":r.created_at,"updated":r.updated_at})
+                json!({
+                    "id":r.id,"name":title,"created":r.created_at,"updated":r.updated_at,
+                    "originator":r.originator,"threadSource":r.thread_source
+                })
             })
             .collect();
         json!({"data":data,"nextCursor":page.next_cursor})

@@ -35,13 +35,15 @@ pub(crate) struct Source {
     cache: PathBuf,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Row {
     modified: Option<u64>,
     id: String,
     title: String,
     created: Option<u64>,
     revision: Option<String>,
+    originator: Option<String>,
+    thread_source: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq, Eq, Serialize)]
@@ -68,6 +70,13 @@ struct Snapshot {
     /// so the finished one is fetched again from the start.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     across_change: bool,
+    /// The client that created a Codex Cloud conversation, as the service
+    /// names it (`codex_work_web`, ...); only its conversation list has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    originator: Option<String>,
+    /// How the conversation was started, as the service names it (`user`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread_source: Option<String>,
 }
 
 /// Bridge pages read for one transcript per refresh. Browser runs carry
@@ -695,6 +704,10 @@ impl Source {
                 row["time"]["updated"].as_u64().map(|n| n.to_string()),
             ),
         };
+        let (originator, thread_source) = match self.kind {
+            Kind::Codex => (label(&row["originator"]), label(&row["threadSource"])),
+            _ => (None, None),
+        };
         let modified = match self.kind {
             Kind::Claude => None,
             Kind::Codex => row["updated"].as_u64(),
@@ -711,6 +724,8 @@ impl Source {
             title: title.filter(|t| !t.trim().is_empty()).unwrap_or(id).into(),
             created,
             revision,
+            originator,
+            thread_source,
         })
     }
     fn detail(
@@ -750,9 +765,7 @@ impl Source {
                     Row {
                         id: id.into(),
                         title,
-                        modified: None,
-                        created: None,
-                        revision: None,
+                        ..Default::default()
                     },
                     lines,
                 );
@@ -763,9 +776,7 @@ impl Source {
                 let mut row = hint.unwrap_or_else(|| Row {
                     id: id.into(),
                     title: id.into(),
-                    modified: None,
-                    created: None,
-                    revision: None,
+                    ..Default::default()
                 });
                 // Continue an incomplete transcript where the last refresh
                 // stopped. A thread still being written to keeps changing, so
@@ -993,7 +1004,7 @@ impl Source {
             let mut changed = Vec::new();
             let mut unchanged_oldest: Option<(u64, Row)> = None;
             for entry in rows.iter().take(limit) {
-                let Ok(row) = self.row(entry) else {
+                let Ok(mut row) = self.row(entry) else {
                     invalid_rows = true;
                     continue;
                 };
@@ -1008,6 +1019,31 @@ impl Source {
                     meta.fetched = 0;
                     self.store(&row.id, meta)?;
                 }
+                // Only the list says where a conversation came from, and a
+                // helper built before that was read does not say. Keep what
+                // is recorded when the list is silent, so that fetching the
+                // transcript again does not erase it; and record what the
+                // list says on a snapshot saved earlier, without fetching.
+                if let Some(current) = &cached {
+                    if row.originator.is_none() {
+                        row.originator.clone_from(&current.originator);
+                    }
+                    if row.thread_source.is_none() {
+                        row.thread_source.clone_from(&current.thread_source);
+                    }
+                }
+                let cached = match cached {
+                    Some(mut current)
+                        if row.originator != current.originator
+                            || row.thread_source != current.thread_source =>
+                    {
+                        current.originator.clone_from(&row.originator);
+                        current.thread_source.clone_from(&row.thread_source);
+                        self.store(&row.id, current)?;
+                        read(&self.path(&row.id))
+                    }
+                    cached => cached,
+                };
                 // Revalidate periodically even if upstream time has not
                 // changed; --refresh bypasses the refresh TTL, not this
                 // per-record debounce.
@@ -1325,7 +1361,22 @@ fn snapshot(row: Row, messages: Vec<Line>) -> Snapshot {
         messages,
         cursor: None,
         across_change: false,
+        originator: row.originator,
+        thread_source: row.thread_source,
     }
+}
+
+/// A short machine name the service gave (`codex_work_web`, `user`); anything
+/// else is dropped rather than shown.
+fn label(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|s| {
+            (1..=64).contains(&s.len())
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
+        })
+        .map(str::to_owned)
 }
 
 fn cursor_messages(detail: &Value) -> Result<Vec<Line>, &'static str> {
@@ -1521,6 +1572,8 @@ fn fetch_source(
                 created: s.created,
                 modified: s.modified,
                 revision: s.revision.clone(),
+                originator: s.originator.clone(),
+                thread_source: s.thread_source.clone(),
             });
         let resume = read(&source.checkpoint_path(id));
         match source
@@ -1549,6 +1602,16 @@ pub(crate) fn url_for_path(path: &Path) -> Option<String> {
 
 pub(crate) fn coverage(path: &Path) -> String {
     read(path).map_or_else(|| "metadata".into(), |s| s.coverage)
+}
+
+/// The client that created the conversation; empty when not recorded.
+pub(crate) fn originator(path: &Path) -> String {
+    read(path).and_then(|s| s.originator).unwrap_or_default()
+}
+
+/// How the conversation was started; empty when not recorded.
+pub(crate) fn thread_source(path: &Path) -> String {
+    read(path).and_then(|s| s.thread_source).unwrap_or_default()
 }
 
 fn is_uuid(id: &str) -> bool {
