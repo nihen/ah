@@ -150,7 +150,8 @@ fn cache_name(parts: &[&str]) -> String {
 /// Where a login's cache is. It has its `present` name; the one the login
 /// filled under its `former` name is given that name first, if nothing has
 /// it and the former one is a private directory of the user. A run that
-/// must not `update` the cache reads the former one where it is.
+/// must not `update` the cache reads the former one where it is, and so
+/// does one that cannot move it.
 fn settle(root: &Path, present: PathBuf, former: Option<PathBuf>, update: bool) -> PathBuf {
     let Some(former) = former else {
         return present;
@@ -160,12 +161,12 @@ fn settle(root: &Path, present: PathBuf, former: Option<PathBuf>, update: bool) 
     if !(free && private_dir(root) && private_dir(&former)) {
         return present;
     }
-    if !update {
-        return former;
+    // Another run may have moved it first: then it is at `present` as well.
+    if update && (fs::rename(&former, &present).is_ok() || !private_dir(&former)) {
+        present
+    } else {
+        former
     }
-    // Another run may have moved it first; either way it is at `present`.
-    let _ = fs::rename(&former, &present);
-    present
 }
 
 #[cfg(unix)]
@@ -929,6 +930,12 @@ mod tests {
         // A run that must not update the cache reads it where it is.
         assert_eq!(settle(false), former);
         assert!(former.join("kept").exists() && !present.exists());
+
+        // So does one that cannot move it.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(settle(true), former);
+        assert!(former.join("kept").exists() && !present.exists());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
 
         assert_eq!(settle(true), present);
         assert!(present.join("kept").exists() && !former.exists());
