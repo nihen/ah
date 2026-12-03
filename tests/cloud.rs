@@ -432,6 +432,97 @@ fn ah_in(home: &std::path::Path, codex: &std::path::Path, args: &[&str]) -> std:
 }
 
 #[test]
+fn codex_conversations_record_where_they_came_from() {
+    const USER: &str = "44444444-4444-4444-4444-444444444444";
+    const CHILD: &str = "55555555-5555-5555-5555-555555555555";
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    // Until `labelled` exists the bridge answers like one built before the
+    // list carried `originator` and `threadSource`.
+    let labelled = home.join("labelled");
+    let trace = home.join("trace");
+    let script = format!(
+        r#"#!/bin/sh
+req=$(cat)
+case "$req" in
+  *'"id":null'*)
+    if [ -e '{labelled}' ]; then
+      printf '%s' '{{"data":[{{"id":"{USER}","name":"Asked","created":1700000000,"updated":1700000001,"originator":"codex_work_web","threadSource":"user"}},{{"id":"{CHILD}","name":"Delegated","created":1700000002,"updated":1700000003,"originator":"codex_work_cca","threadSource":"not a label"}}],"nextCursor":null}}'
+    else
+      printf '%s' '{{"data":[{{"id":"{USER}","name":"Asked","created":1700000000,"updated":1700000001}},{{"id":"{CHILD}","name":"Delegated","created":1700000002,"updated":1700000003}}],"nextCursor":null}}'
+    fi
+    ;;
+  *)
+    printf 'x\n' >> '{trace}'
+    id=$(printf '%s' "$req" | sed 's/.*"id":"\([0-9a-f-]*\)".*/\1/')
+    printf '{{"id":"%s","messages":[{{"role":"user","text":"question"}},{{"role":"assistant","text":"answer"}}],"nextCursor":null}}' "$id"
+    ;;
+esac
+"#,
+        labelled = labelled.display(),
+        trace = trace.display(),
+    );
+    let codex = codex_cloud_home(home, &script);
+    let log = || {
+        let out = ah_in(
+            home,
+            &codex,
+            &[
+                "-a",
+                "log",
+                "--refresh",
+                "--ltsv",
+                "-o",
+                "id,agent,origin,coverage,originator,thread_source",
+            ],
+        );
+        assert!(out.status.success(), "{:?}", out.stderr);
+        let text = String::from_utf8(out.stdout).unwrap();
+        let row = |id: &str| {
+            text.lines()
+                .find(|line| line.contains(id))
+                .unwrap_or_else(|| panic!("{id} missing in {text}"))
+                .to_owned()
+        };
+        (row(USER), row(CHILD))
+    };
+    let tail = "agent:codex\torigin:cloud\tcoverage:messages";
+    // A bridge that does not report them leaves both fields empty.
+    let (user, child) = log();
+    assert_eq!(
+        user,
+        format!("id:{USER}\t{tail}\toriginator:\tthread_source:")
+    );
+    assert_eq!(
+        child,
+        format!("id:{CHILD}\t{tail}\toriginator:\tthread_source:")
+    );
+    let fetched = std::fs::read_to_string(&trace).unwrap();
+    assert_eq!(fetched.lines().count(), 2);
+    // Once the list reports them they are added to the saved snapshots
+    // without fetching the unchanged transcripts again; a value that is not
+    // a plain name is not shown.
+    std::fs::write(&labelled, "").unwrap();
+    let (user, child) = log();
+    assert_eq!(
+        user,
+        format!("id:{USER}\t{tail}\toriginator:codex_work_web\tthread_source:user")
+    );
+    assert_eq!(
+        child,
+        format!("id:{CHILD}\t{tail}\toriginator:codex_work_cca\tthread_source:")
+    );
+    assert_eq!(std::fs::read_to_string(&trace).unwrap(), fetched);
+    // An older bridge afterwards does not erase what was recorded.
+    std::fs::remove_file(&labelled).unwrap();
+    let (user, _) = log();
+    assert_eq!(
+        user,
+        format!("id:{USER}\t{tail}\toriginator:codex_work_web\tthread_source:user")
+    );
+}
+
+#[test]
 fn long_untitled_codex_threads_are_fetched_over_refreshes() {
     const THREAD: &str = "33333333-3333-3333-3333-333333333333";
     let tmp = tempfile::tempdir().unwrap();

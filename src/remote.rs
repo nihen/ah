@@ -148,7 +148,14 @@ fn fetch_one(
                     requested.retain(|f| !matches!(f, Field::Model | Field::Models));
                 } else {
                     requested.retain(|f| {
-                        !matches!(f, Field::Origin | Field::Coverage | Field::Url)
+                        !matches!(
+                            f,
+                            Field::Origin
+                                | Field::Coverage
+                                | Field::Url
+                                | Field::Originator
+                                | Field::ThreadSource
+                        )
                             || !e.contains(&format!("unknown field '{}'", f.name()))
                     });
                 }

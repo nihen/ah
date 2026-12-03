@@ -830,6 +830,8 @@ pub fn resolve_fields_with_mmap(
                 crate::cloud::providers::url_for_path(path).unwrap_or_default()
             }
             Field::Url => crate::cloud::url_for_path(path),
+            Field::Originator if other_cloud => crate::cloud::providers::originator(path),
+            Field::ThreadSource if other_cloud => crate::cloud::providers::thread_source(path),
             Field::Project | Field::ProjectRaw if cloud => String::new(),
             Field::Project => match cwd {
                 Some(ref cwd_str) => project_name(cwd_str),

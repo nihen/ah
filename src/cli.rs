@@ -123,6 +123,8 @@ pub enum Field {
     Origin,
     Coverage,
     Url,
+    Originator,
+    ThreadSource,
 }
 
 impl Field {
@@ -157,6 +159,8 @@ impl Field {
             Field::Origin => "origin",
             Field::Coverage => "coverage",
             Field::Url => "url",
+            Field::Originator => "originator",
+            Field::ThreadSource => "thread_source",
         }
     }
 
@@ -190,12 +194,14 @@ impl Field {
             Field::Origin,
             Field::Coverage,
             Field::Url,
+            Field::Originator,
+            Field::ThreadSource,
             Field::PromptTimes,
         ]
     }
 
     pub fn all_names() -> &'static str {
-        "agent, project, project_raw, modified_at, created_at, title, first_prompt, last_prompt, prompts, responses, messages, transcript, matched, path, cwd, id, resume_cmd, turns, size, running, pid, archived, parent_id, model, models, prompt_times, origin, coverage, url"
+        "agent, project, project_raw, modified_at, created_at, title, first_prompt, last_prompt, prompts, responses, messages, transcript, matched, path, cwd, id, resume_cmd, turns, size, running, pid, archived, parent_id, model, models, prompt_times, origin, coverage, url, originator, thread_source"
     }
 
     pub fn description(&self) -> &'static str {
@@ -230,6 +236,10 @@ impl Field {
                 "Cloud transcript coverage (messages, latest-turn, prompt-only, or metadata)"
             }
             Field::Url => "Original URL of a Cloud session",
+            Field::Originator => "Client that created a Codex Cloud conversation",
+            Field::ThreadSource => {
+                "How a Codex Cloud conversation was started, as the service names it"
+            }
             Field::PromptTimes => {
                 "Times of the user prompts as JSON array (Unix seconds; null if not recorded)"
             }
@@ -269,6 +279,8 @@ impl Field {
             Field::Origin => "cloud",
             Field::Coverage => "latest-turn",
             Field::Url => "https://chatgpt.com/codex/tasks/task_e_...",
+            Field::Originator => "codex_work_web",
+            Field::ThreadSource => "user",
         }
     }
 
@@ -310,6 +322,8 @@ impl FromStr for Field {
             "origin" => Ok(Field::Origin),
             "coverage" => Ok(Field::Coverage),
             "url" => Ok(Field::Url),
+            "originator" => Ok(Field::Originator),
+            "thread_source" => Ok(Field::ThreadSource),
             "models" => Ok(Field::Models),
             _ => Err(format!(
                 "unknown field '{}'. available: {}",
@@ -2285,7 +2299,7 @@ mod tests {
 
     #[test]
     fn test_field_all_count() {
-        assert_eq!(Field::all().len(), 29);
+        assert_eq!(Field::all().len(), 31);
     }
 
     #[test]
