@@ -541,6 +541,113 @@ esac
 }
 
 #[test]
+fn signing_in_again_keeps_the_cloud_history_of_the_same_user() {
+    const THREAD: &str = "66666666-6666-6666-6666-666666666666";
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let script = format!(
+        r#"#!/bin/sh
+req=$(cat)
+case "$req" in
+  *'"id":null'*)
+    printf '%s' '{{"data":[{{"id":"{THREAD}","name":"Kept","created":1700000000,"updated":1700000001}}],"nextCursor":null}}'
+    ;;
+  *)
+    printf '%s' '{{"id":"{THREAD}","messages":[{{"role":"user","text":"question"}},{{"role":"assistant","text":"answer"}}],"nextCursor":null}}'
+    ;;
+esac
+"#
+    );
+    let codex = codex_cloud_home(home, &script);
+    let sign_in = |owner: &str, user: Option<&str>| {
+        let mut tokens = json!({
+            "access_token":"fixture-only", "account_id":"first", "login_owner_id":owner
+        });
+        if let Some(user) = user {
+            tokens["id_token"] = id_token(user).into();
+        }
+        let auth = codex.join("auth.json");
+        std::fs::write(
+            &auth,
+            json!({"auth_mode":"chatgpt","tokens":tokens}).to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let name = |input: &[u8]| -> String {
+        Sha256::digest(input)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let (of_user, of_login) = (name(b"user\0first\0user-1"), name(b"owner\0first"));
+    let tasks = home.join(".ah-codex-cloud");
+    let conversations = |name: &str| {
+        home.join(".ah-provider-cloud")
+            .join(format!("codex_conversations-{name}"))
+    };
+
+    let refreshed = ah_in(home, &codex, &["-a", "log", "--refresh", "-o", "id"]);
+    assert!(refreshed.status.success(), "{:?}", refreshed.stderr);
+    assert!(String::from_utf8_lossy(&refreshed.stdout).contains(THREAD));
+    assert!(conversations(&of_user).is_dir());
+
+    // What a version that named the cache after the login left behind, for
+    // conversations and for tasks. Tasks are only read from here on: asking
+    // for them would reach the real service.
+    std::fs::rename(conversations(&of_user), conversations(&of_login)).unwrap();
+    for dir in [&tasks, &tasks.join(&of_login)] {
+        std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    std::fs::write(
+        tasks.join(&of_login).join(format!("{ID}.jsonl")),
+        json!({"type":"session_meta","payload":{"id":ID,"cloud_title":"Task","cloud_created_at":2.0}})
+            .to_string(),
+    )
+    .unwrap();
+    let config = home.join(".ahrc");
+    let mut enabled = std::fs::read_to_string(&config).unwrap();
+    enabled.push_str("[cloud.codex]\nenabled = true\n");
+    std::fs::write(&config, enabled).unwrap();
+    let listed = || {
+        // Finding no session at all is reported as a failure.
+        let out = ah_in(home, &codex, &["-a", "log", "--offline", "-o", "id"]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        (text.contains(THREAD), text.contains(ID))
+    };
+
+    // A run that must not update the cache reads it where it is.
+    let read_only = Command::new(env!("CARGO_BIN_EXE_ah"))
+        .env("HOME", home)
+        .env("CODEX_HOME", &codex)
+        .env("AH_NO_CLOUD_SYNC", "1")
+        .current_dir(home)
+        .args(["-a", "log", "-o", "id"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(read_only.stdout).unwrap();
+    assert!(text.contains(THREAD) && text.contains(ID), "{text}");
+    assert!(conversations(&of_login).is_dir() && !conversations(&of_user).exists());
+    assert!(tasks.join(&of_login).is_dir() && !tasks.join(&of_user).exists());
+
+    assert_eq!(listed(), (true, true));
+    assert!(conversations(&of_user).is_dir() && !conversations(&of_login).exists());
+    assert!(tasks.join(&of_user).is_dir() && !tasks.join(&of_login).exists());
+
+    sign_in("another-login", Some("user-1"));
+    assert_eq!(listed(), (true, true));
+
+    sign_in("another-login", Some("user-2"));
+    assert_eq!(listed(), (false, false));
+    // A login that does not say who signed in has a cache of its own.
+    sign_in("another-login", None);
+    assert_eq!(listed(), (false, false));
+
+    sign_in("owner", Some("user-1"));
+    assert_eq!(listed(), (true, true));
+}
+
+#[test]
 fn long_untitled_codex_threads_are_fetched_over_refreshes() {
     const THREAD: &str = "33333333-3333-3333-3333-333333333333";
     let tmp = tempfile::tempdir().unwrap();
