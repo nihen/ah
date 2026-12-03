@@ -155,8 +155,7 @@ fn fetch_one(
                                 | Field::Url
                                 | Field::Originator
                                 | Field::ThreadSource
-                        )
-                            || !e.contains(&format!("unknown field '{}'", f.name()))
+                        ) || !e.contains(&format!("unknown field '{}'", f.name()))
                     });
                 }
                 if old_len == requested.len() {

@@ -1004,7 +1004,7 @@ impl Source {
             let mut changed = Vec::new();
             let mut unchanged_oldest: Option<(u64, Row)> = None;
             for entry in rows.iter().take(limit) {
-                let Ok(row) = self.row(entry) else {
+                let Ok(mut row) = self.row(entry) else {
                     invalid_rows = true;
                     continue;
                 };
@@ -1019,18 +1019,26 @@ impl Source {
                     meta.fetched = 0;
                     self.store(&row.id, meta)?;
                 }
-                // Only the list says where a conversation came from: record it
-                // on a snapshot saved before that was read, without fetching
-                // the transcript again.
+                // Only the list says where a conversation came from, and a
+                // helper built before that was read does not say. Keep what
+                // is recorded when the list is silent, so that fetching the
+                // transcript again does not erase it; and record what the
+                // list says on a snapshot saved earlier, without fetching.
+                if let Some(current) = &cached {
+                    if row.originator.is_none() {
+                        row.originator.clone_from(&current.originator);
+                    }
+                    if row.thread_source.is_none() {
+                        row.thread_source.clone_from(&current.thread_source);
+                    }
+                }
                 let cached = match cached {
                     Some(mut current)
-                        if (row.originator.is_some() && row.originator != current.originator)
-                            || (row.thread_source.is_some()
-                                && row.thread_source != current.thread_source) =>
+                        if row.originator != current.originator
+                            || row.thread_source != current.thread_source =>
                     {
-                        current.originator = row.originator.clone().or(current.originator);
-                        current.thread_source =
-                            row.thread_source.clone().or(current.thread_source);
+                        current.originator.clone_from(&row.originator);
+                        current.thread_source.clone_from(&row.thread_source);
                         self.store(&row.id, current)?;
                         read(&self.path(&row.id))
                     }

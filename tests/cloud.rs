@@ -440,6 +440,8 @@ fn codex_conversations_record_where_they_came_from() {
     // Until `labelled` exists the bridge answers like one built before the
     // list carried `originator` and `threadSource`.
     let labelled = home.join("labelled");
+    // While `moved` exists that older bridge reports a later update of USER.
+    let moved = home.join("moved");
     let trace = home.join("trace");
     let script = format!(
         r#"#!/bin/sh
@@ -448,6 +450,8 @@ case "$req" in
   *'"id":null'*)
     if [ -e '{labelled}' ]; then
       printf '%s' '{{"data":[{{"id":"{USER}","name":"Asked","created":1700000000,"updated":1700000001,"originator":"codex_work_web","threadSource":"user"}},{{"id":"{CHILD}","name":"Delegated","created":1700000002,"updated":1700000003,"originator":"codex_work_cca","threadSource":"not a label"}}],"nextCursor":null}}'
+    elif [ -e '{moved}' ]; then
+      printf '%s' '{{"data":[{{"id":"{USER}","name":"Asked","created":1700000000,"updated":1700000009}},{{"id":"{CHILD}","name":"Delegated","created":1700000002,"updated":1700000003}}],"nextCursor":null}}'
     else
       printf '%s' '{{"data":[{{"id":"{USER}","name":"Asked","created":1700000000,"updated":1700000001}},{{"id":"{CHILD}","name":"Delegated","created":1700000002,"updated":1700000003}}],"nextCursor":null}}'
     fi
@@ -460,6 +464,7 @@ case "$req" in
 esac
 "#,
         labelled = labelled.display(),
+        moved = moved.display(),
         trace = trace.display(),
     );
     let codex = codex_cloud_home(home, &script);
@@ -519,6 +524,19 @@ esac
     assert_eq!(
         user,
         format!("id:{USER}\t{tail}\toriginator:codex_work_web\tthread_source:user")
+    );
+    assert_eq!(std::fs::read_to_string(&trace).unwrap(), fetched);
+    // Nor does it when the conversation has moved on and its transcript is
+    // fetched again.
+    std::fs::write(&moved, "").unwrap();
+    let (user, _) = log();
+    assert_eq!(
+        user,
+        format!("id:{USER}\t{tail}\toriginator:codex_work_web\tthread_source:user")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap().lines().count(),
+        fetched.lines().count() + 1
     );
 }
 
