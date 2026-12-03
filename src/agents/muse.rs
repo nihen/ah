@@ -40,6 +40,7 @@ const CHAT_MARKS: [&[u8]; 2] = [
 const ONBOARDING: &[u8] = br#""source":"runtime.onboarding""#;
 /// The opening of the prompt a subagent is started with.
 const SUBAGENT_NOTICE: &str = "[Subagent Context] You are running as a subagent";
+const USER_ROLE: &[u8] = br#""role":"user""#;
 
 /// The item of an `item` record.
 fn item(val: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -116,22 +117,33 @@ impl MusePlugin {
 
     /// Whether a prompt of the session opens with the subagent notice. A
     /// chat can show the notice too (a reply that quotes it, the output of a
-    /// tool that read a subagent's file), so the record is looked at.
+    /// tool that read a subagent's file), so the record is looked at: once
+    /// for a line, and only if the line is a user's.
     fn starts_as_subagent(data: &[u8]) -> bool {
-        memmem::find_iter(data, SUBAGENT_NOTICE.as_bytes()).any(|at| {
+        let notice = memmem::Finder::new(SUBAGENT_NOTICE);
+        let mut from = 0;
+        while let Some(found) = notice.find(&data[from..]) {
+            let at = from + found;
             let start = memchr::memrchr(b'\n', &data[..at]).map_or(0, |i| i + 1);
             let end = memchr::memchr(b'\n', &data[at..]).map_or(data.len(), |i| at + i);
-            serde_json::from_slice::<serde_json::Value>(&data[start..end])
-                .ok()
-                .as_ref()
-                .and_then(item)
-                .is_some_and(|item| {
-                    str_of(item, "role") == Some("user")
-                        && message_texts(item)
-                            .next()
-                            .is_some_and(|text| text.starts_with(SUBAGENT_NOTICE))
-                })
-        })
+            let line = &data[start..end];
+            if memmem::find(line, USER_ROLE).is_some()
+                && serde_json::from_slice::<serde_json::Value>(line)
+                    .ok()
+                    .as_ref()
+                    .and_then(item)
+                    .is_some_and(|item| {
+                        str_of(item, "role") == Some("user")
+                            && message_texts(item)
+                                .next()
+                                .is_some_and(|text| text.starts_with(SUBAGENT_NOTICE))
+                    })
+            {
+                return true;
+            }
+            from = end;
+        }
+        false
     }
 
     fn is_chat(data: &[u8]) -> bool {
@@ -229,28 +241,30 @@ impl AgentPlugin for MusePlugin {
 
     /// A `user` message is a prompt: the person's in a chat, the runtime's
     /// or the parent agent's elsewhere (but see `role`). The agent's replies
-    /// and the notes it shows while it works are its messages. Each text
-    /// part is a message of its own, as it is one string in the file.
+    /// and the notes it shows while it works are its messages. A prompt is
+    /// one message, its first text part (the others are still searched); a
+    /// reply is a message for each part. Either is one string of the file.
     fn messages_from_value(&self, val: &serde_json::Value) -> Vec<Message> {
         let Some(item) = item(val) else {
             return Vec::new();
         };
         let time = val.get("created_at");
-        let make: fn(String) -> Message = match (str_of(item, "type"), role(val, item)) {
-            (Some("commentary_text"), _) => {
-                return str_of(item, "text")
-                    .filter(|text| !text.trim().is_empty())
-                    .map(|text| Message::assistant(text.to_string()).at(time))
-                    .into_iter()
-                    .collect();
+        let assistant = |text: &str| Message::assistant(text.to_string()).at(time);
+        match (str_of(item, "type"), role(val, item)) {
+            (Some("commentary_text"), _) => str_of(item, "text")
+                .filter(|text| !text.trim().is_empty())
+                .map(assistant)
+                .into_iter()
+                .collect(),
+            (Some("message" | "message_parts"), Some("user")) => message_texts(item)
+                .take(1)
+                .map(|text| Message::user(text.to_string()).at(time))
+                .collect(),
+            (Some("message" | "message_parts"), Some("assistant")) => {
+                message_texts(item).map(assistant).collect()
             }
-            (Some("message" | "message_parts"), Some("user")) => Message::user,
-            (Some("message" | "message_parts"), Some("assistant")) => Message::assistant,
-            _ => return Vec::new(),
-        };
-        message_texts(item)
-            .map(|text| make(text.to_string()).at(time))
-            .collect()
+            _ => Vec::new(),
+        }
     }
 
     fn iter_search_records(&self, path: &Path, visit: &mut RecordVisitor<'_>) {
@@ -407,15 +421,15 @@ mod tests {
         let lines = [
             HEADER,
             r#"{"type":"item","seq":1,"source":"runtime","item":{"type":"message_parts","role":"user","parts":[{"type":"text","text":" "},{"type":"text","text":"the notice"},{"type":"file_ref","path":"a.png"},{"type":"text","text":"the task"}]},"created_at":"2026-11-21T10:43:52.000000000+00:00"}"#,
-            r#"{"type":"item","seq":2,"source":"runtime","item":{"type":"message_parts","role":"assistant","parts":[{"type":"text","text":"done"}]},"created_at":"2026-11-21T10:43:53.000000000+00:00"}"#,
+            r#"{"type":"item","seq":2,"source":"runtime","item":{"type":"message_parts","role":"assistant","parts":[{"type":"text","text":"done"},{"type":"text","text":"and more"}]},"created_at":"2026-11-21T10:43:53.000000000+00:00"}"#,
         ];
         let got = messages(&lines);
         assert_eq!(
             got.iter().map(|m| (m.0, m.1.as_str())).collect::<Vec<_>>(),
             [
                 (MessageRole::User, "the notice"),
-                (MessageRole::User, "the task"),
                 (MessageRole::Assistant, "done"),
+                (MessageRole::Assistant, "and more"),
             ]
         );
         let mut texts = Vec::new();
@@ -427,7 +441,7 @@ mod tests {
                 true
             },
         );
-        assert_eq!(texts, ["the notice", "the task", "done"]);
+        assert_eq!(texts, ["the notice", "the task", "done", "and more"]);
     }
 
     #[test]
