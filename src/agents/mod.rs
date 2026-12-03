@@ -9,6 +9,8 @@ mod dsh;
 pub(crate) mod entries;
 mod gemini;
 mod grok;
+mod grokbot;
+mod muse;
 mod opencode;
 mod pi;
 mod zstd_log;
@@ -478,7 +480,7 @@ impl AgentPlugin for UnknownPlugin {
 }
 
 static UNKNOWN_PLUGIN: UnknownPlugin = UnknownPlugin;
-static PLUGINS: [&'static dyn AgentPlugin; 10] = [
+static PLUGINS: [&'static dyn AgentPlugin; 12] = [
     &claude::PLUGIN,
     &codex::PLUGIN,
     &gemini::PLUGIN,
@@ -489,6 +491,8 @@ static PLUGINS: [&'static dyn AgentPlugin; 10] = [
     &opencode::PLUGIN,
     &pi::PLUGIN,
     &dsh::PLUGIN,
+    &muse::PLUGIN,
+    &grokbot::PLUGIN,
 ];
 
 pub fn all_plugins() -> &'static [&'static dyn AgentPlugin] {
@@ -538,6 +542,8 @@ mod tests {
         assert_eq!(find_plugin("opencode").unwrap().id(), "opencode");
         assert_eq!(find_plugin("pi").unwrap().id(), "pi");
         assert_eq!(find_plugin("dsh").unwrap().id(), "dsh");
+        assert_eq!(find_plugin("muse").unwrap().id(), "muse");
+        assert_eq!(find_plugin("grokbot").unwrap().id(), "grokbot");
         assert!(find_plugin("foobar").is_none());
     }
 
@@ -611,6 +617,25 @@ mod tests {
             ))
             .id(),
             "dsh"
+        );
+        assert_eq!(
+            find_plugin_for_path(Path::new(
+                "/home/hatch/agents/agent-0192/sessions/0192.jsonl"
+            ))
+            .id(),
+            "muse"
+        );
+        assert_eq!(
+            find_plugin_for_path(Path::new("/home/box/sand-data/search-index.db/0192-bot")).id(),
+            "grokbot"
+        );
+        // a Claude subagent transcript is not a Muse session
+        assert_eq!(
+            find_plugin_for_path(Path::new(
+                "/home/user/.claude/projects/-srv-proj/0192/subagents/agent-a1.jsonl"
+            ))
+            .id(),
+            "claude"
         );
         assert_eq!(
             find_plugin_for_path(Path::new("/tmp/random.txt")).id(),
