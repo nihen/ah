@@ -1,29 +1,16 @@
 # ah — Agent History
 
-Cross-agent session search CLI written in Rust. Treat `README.md` as the source of truth for usage and output specifications.
+Treat `README.md` as the source of truth for usage and output specifications.
 
-## Build and verification
+## Verification
 
-```bash
-cargo test
-make install
-```
+CI runs `cargo fmt --check`, `cargo clippy --all-targets --all-features --locked -- -D warnings`, and `cargo test --locked`. Run `make install` when verifying behavior with the installed CLI. If a change affects search performance, also benchmark representative `ah -a log` and `ah -a -q <query> log` commands.
 
-Run targeted tests during development and `cargo test` before completing changes. Run `make install` when verifying behavior with the installed CLI. If a change affects search performance, also benchmark representative `ah -a log` and `ah -a -q <query> log` commands.
+## Design constraints
 
-## Architecture
+Keep search and parsing in-process. Remote aggregation runs `ah` over SSH on the host where the data lives.
 
-- `cli.rs`: clap definitions
-- `agents/`: built-in parser plugins and shared helpers
-- `collector.rs` / `pipeline.rs` / `resolver.rs` / `search.rs`: collection, filtering, resolution, and search
-- `output.rs`: shared TSV/LTSV/JSON output for log, project, and memory
-- `show.rs` / `resume.rs`: transcript display and resuming sessions in the original agent
-
-Keep search and parsing in-process. Remote aggregation uses SSH to run `ah` on the host where the data lives (`--remote` or `-A`). Ordinary subcommands filter by the current directory; `-a` selects all directories. The `project` subcommand defaults to all directories.
-
-## Extending agents
-
-To reuse an existing parser through configuration, use `[agents.<name>]` in `~/.ahrc`. For a new format, add a parser under `src/agents/` and register it in `src/agents/mod.rs`. Follow the existing plugins and the `AgentPlugin` trait.
+To support an agent whose format an existing parser already reads, use `[agents.<name>]` in `~/.ahrc` instead of adding code. Add a parser under `src/agents/` only for a new format.
 
 ## Pull requests
 

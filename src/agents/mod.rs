@@ -530,6 +530,32 @@ pub fn find_plugin_for_path(path: &Path) -> &'static dyn AgentPlugin {
 mod tests {
     use super::*;
 
+    /// A parser file that `mod.rs` does not declare is silently left out of
+    /// the build; a declared plugin missing from `PLUGINS` already fails the
+    /// dead-code lint.
+    #[test]
+    fn every_file_in_agents_is_a_declared_module() {
+        let source = include_str!("mod.rs");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agents");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            if name == "mod" {
+                continue;
+            }
+            let declaration = format!("mod {name};");
+            assert!(
+                source.lines().any(|line| {
+                    line == declaration || line == format!("pub(crate) {declaration}")
+                }),
+                "src/agents/{name}.rs is not declared in src/agents/mod.rs"
+            );
+        }
+    }
+
     #[test]
     fn test_find_plugin() {
         assert_eq!(find_plugin("claude").unwrap().id(), "claude");
