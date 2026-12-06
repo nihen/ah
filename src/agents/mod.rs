@@ -115,6 +115,13 @@ pub trait AgentPlugin: Sync {
         Vec::new()
     }
 
+    /// Return the JSONL file path to tail in `--follow` mode, or `None` if
+    /// this session cannot be followed (e.g. a compressed archive or a plugin
+    /// without follow support).
+    fn follow_path(&self, path: &Path) -> Option<PathBuf> {
+        self.can_follow().then(|| path.to_path_buf())
+    }
+
     /// Return the file path to use for full-text search (mmap).
     /// Defaults to the session file itself. Override when the searchable
     /// content lives in a different file (e.g. Copilot events.jsonl).

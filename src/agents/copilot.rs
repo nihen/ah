@@ -193,6 +193,21 @@ fn push_escape(out: &mut String, chars: &mut impl Iterator<Item = char>) -> Opti
     Some(())
 }
 
+fn copilot_message_from_value(val: &serde_json::Value) -> Option<Message> {
+    // Tool-call-only assistant turns carry an empty `content`.
+    let text = val
+        .pointer("/data/content")
+        .and_then(|v| v.as_str())
+        .filter(|text| !text.trim().is_empty())?;
+    match val.get("type").and_then(|v| v.as_str()) {
+        Some("user.message") => Some(Message::user(text.to_string()).at(val.get("timestamp"))),
+        Some("assistant.message") => {
+            Some(Message::assistant(text.to_string()).at(val.get("timestamp")))
+        }
+        _ => None,
+    }
+}
+
 impl AgentPlugin for CopilotPlugin {
     fn id(&self) -> &'static str {
         "copilot"
@@ -222,6 +237,17 @@ impl AgentPlugin for CopilotPlugin {
 
     fn can_memory(&self) -> bool {
         true
+    }
+    fn can_follow(&self) -> bool {
+        true
+    }
+
+    fn follow_path(&self, path: &Path) -> Option<PathBuf> {
+        Self::events_path(path).filter(|p| p.is_file())
+    }
+
+    fn messages_from_value(&self, val: &serde_json::Value) -> Vec<Message> {
+        copilot_message_from_value(val).into_iter().collect()
     }
 
     fn global_memory_sources(&self, home: &Path) -> Vec<MemorySource> {
@@ -349,21 +375,9 @@ impl AgentPlugin for CopilotPlugin {
         let Some(events_path) = Self::events_path(path) else {
             return;
         };
-        for_each_jsonl_value(&events_path, |val| {
-            // Tool-call-only assistant turns carry an empty `content`.
-            let text = val
-                .pointer("/data/content")
-                .and_then(|v| v.as_str())
-                .filter(|text| !text.trim().is_empty());
-            match (val.get("type").and_then(|v| v.as_str()), text) {
-                (Some("user.message"), Some(text)) => {
-                    visit(Message::user(text.to_string()).at(val.get("timestamp")))
-                }
-                (Some("assistant.message"), Some(text)) => {
-                    visit(Message::assistant(text.to_string()).at(val.get("timestamp")))
-                }
-                _ => true,
-            }
+        for_each_jsonl_value(&events_path, |val| match copilot_message_from_value(val) {
+            Some(message) => visit(message),
+            None => true,
         });
     }
 
@@ -978,5 +992,45 @@ paras: >\n  one\n  two\n\n  three\n";
             PLUGIN.resolve_models(&path).map(|m| m.joined()).as_deref(),
             Some("claude-opus-4.6,gpt-5.6-luna")
         );
+    }
+
+    #[test]
+    fn follow_uses_events_jsonl_and_extracts_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = session(
+            tmp.path(),
+            "f1",
+            WORKSPACE,
+            Some(r#"{"type":"user.message","data":{"content":"hello"}}"#),
+        );
+        assert!(PLUGIN.can_follow());
+        assert_eq!(
+            PLUGIN.follow_path(&path).as_deref(),
+            Some(path.parent().unwrap().join("events.jsonl").as_path())
+        );
+
+        let user: serde_json::Value =
+            serde_json::from_str(r#"{"type":"user.message","data":{"content":"hi"}}"#).unwrap();
+        let assistant: serde_json::Value =
+            serde_json::from_str(r#"{"type":"assistant.message","data":{"content":"hey"}}"#)
+                .unwrap();
+        let tool_only: serde_json::Value =
+            serde_json::from_str(r#"{"type":"assistant.message","data":{"content":"   "}}"#)
+                .unwrap();
+
+        let u_msgs = PLUGIN.messages_from_value(&user);
+        assert_eq!(u_msgs.len(), 1);
+        assert_eq!(u_msgs[0].role, crate::agents::MessageRole::User);
+        assert_eq!(u_msgs[0].text, "hi");
+
+        let a_msgs = PLUGIN.messages_from_value(&assistant);
+        assert_eq!(a_msgs.len(), 1);
+        assert_eq!(a_msgs[0].role, crate::agents::MessageRole::Assistant);
+        assert_eq!(a_msgs[0].text, "hey");
+
+        assert!(PLUGIN.messages_from_value(&tool_only).is_empty());
+
+        let no_events = session(tmp.path(), "f2", WORKSPACE, None);
+        assert_eq!(PLUGIN.follow_path(&no_events), None);
     }
 }

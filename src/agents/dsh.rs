@@ -558,6 +558,20 @@ impl AgentPlugin for DshPlugin {
     fn can_memory(&self) -> bool {
         true
     }
+    fn can_follow(&self) -> bool {
+        true
+    }
+
+    fn follow_path(&self, path: &Path) -> Option<PathBuf> {
+        (!is_compressed(path)).then(|| path.to_path_buf())
+    }
+
+    fn messages_from_value(&self, val: &serde_json::Value) -> Vec<Message> {
+        val.get("type")
+            .and_then(|v| v.as_str())
+            .map(|kind| messages_of(kind, val))
+            .unwrap_or_default()
+    }
 
     fn global_memory_sources(&self, home: &Path) -> Vec<MemorySource> {
         let base = crate::config::resolve_agent_base("dsh").unwrap_or_else(|| home.join(".dsh"));
@@ -1069,5 +1083,39 @@ mod tests {
         assert!(prompt_event_has_text(line.as_bytes()));
         let line = line.replace("\"kind\":\"user\"", "\"kind\":\"runtime\"");
         assert!(!prompt_event_has_text(line.as_bytes()));
+    }
+
+    #[test]
+    fn follow_supports_plain_jsonl_and_rejects_compressed() {
+        let plain = Path::new("/tmp/session.jsonl");
+        let compressed = Path::new("/tmp/session.jsonl.zstd");
+        assert!(PLUGIN.can_follow());
+        assert_eq!(PLUGIN.follow_path(plain), Some(plain.to_path_buf()));
+        assert_eq!(PLUGIN.follow_path(compressed), None);
+
+        let user: serde_json::Value = serde_json::from_str(
+            r#"{"type":"user/message","data":{"source":{"kind":"user"},"content":[{"type":"text","text":"hello"}]}}"#,
+        )
+        .unwrap();
+        let assistant: serde_json::Value = serde_json::from_str(
+            r#"{"type":"assistant/message","data":{"message":{"content":[{"type":"text","text":"world"}]}}}"#,
+        )
+        .unwrap();
+        let runtime: serde_json::Value = serde_json::from_str(
+            r#"{"type":"user/message","data":{"source":{"kind":"runtime"},"content":[{"type":"text","text":"sys"}]}}"#,
+        )
+        .unwrap();
+
+        let u_msgs = PLUGIN.messages_from_value(&user);
+        assert_eq!(u_msgs.len(), 1);
+        assert_eq!(u_msgs[0].role, crate::agents::MessageRole::User);
+        assert_eq!(u_msgs[0].text, "hello");
+
+        let a_msgs = PLUGIN.messages_from_value(&assistant);
+        assert_eq!(a_msgs.len(), 1);
+        assert_eq!(a_msgs[0].role, crate::agents::MessageRole::Assistant);
+        assert_eq!(a_msgs[0].text, "world");
+
+        assert!(PLUGIN.messages_from_value(&runtime).is_empty());
     }
 }
