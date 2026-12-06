@@ -204,9 +204,11 @@ fn run_inner(args: ShowArgs, filter: &FilterArgs, check_account: bool) -> Result
     // Validate --follow against plugin capability before displaying anything
     let plugin = agents::find_plugin_for_path(&path);
     let follow_target = if follow {
-        Some(plugin.follow_path(&path).ok_or_else(|| {
-            format!("--follow is not supported for {} sessions", plugin.id())
-        })?)
+        Some(
+            plugin
+                .follow_path(&path)
+                .ok_or_else(|| format!("--follow is not supported for {} sessions", plugin.id()))?,
+        )
     } else {
         None
     };
