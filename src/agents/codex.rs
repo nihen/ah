@@ -469,6 +469,22 @@ impl AgentPlugin for CodexPlugin {
     fn can_memory(&self) -> bool {
         true
     }
+    fn can_follow(&self) -> bool {
+        true
+    }
+
+    fn follow_path(&self, path: &Path) -> Option<PathBuf> {
+        (!is_compressed(path)).then(|| path.to_path_buf())
+    }
+
+    fn messages_from_value(&self, val: &serde_json::Value) -> Vec<Message> {
+        let mut messages = Vec::new();
+        visit_message_value(val, &mut |message| {
+            messages.push(message);
+            true
+        });
+        messages
+    }
 
     fn global_memory_sources(&self, home: &Path) -> Vec<MemorySource> {
         let base =
@@ -1290,5 +1306,37 @@ mod tests {
             PLUGIN.resolve_models(&path).map(|m| m.joined()).as_deref(),
             Some("gpt-6-astra,gpt-6-sol")
         );
+    }
+
+    #[test]
+    fn follow_supports_plain_jsonl_and_rejects_compressed() {
+        let plain = Path::new("/tmp/rollout-2026-01-01.jsonl");
+        let compressed = Path::new("/tmp/rollout-2026-01-01.jsonl.zst");
+        assert!(PLUGIN.can_follow());
+        assert_eq!(PLUGIN.follow_path(plain), Some(plain.to_path_buf()));
+        assert_eq!(PLUGIN.follow_path(compressed), None);
+
+        let user: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"fix bug"}]}}"#,
+        )
+        .unwrap();
+        let assistant: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response_item","payload":{"role":"assistant","content":[{"type":"output_text","text":"done"}]}}"#,
+        )
+        .unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(r#"{"type":"session_meta","payload":{"id":"abc"}}"#).unwrap();
+
+        let u_msgs = PLUGIN.messages_from_value(&user);
+        assert_eq!(u_msgs.len(), 1);
+        assert_eq!(u_msgs[0].role, crate::agents::MessageRole::User);
+        assert_eq!(u_msgs[0].text, "fix bug");
+
+        let a_msgs = PLUGIN.messages_from_value(&assistant);
+        assert_eq!(a_msgs.len(), 1);
+        assert_eq!(a_msgs[0].role, crate::agents::MessageRole::Assistant);
+        assert_eq!(a_msgs[0].text, "done");
+
+        assert!(PLUGIN.messages_from_value(&meta).is_empty());
     }
 }

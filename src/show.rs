@@ -203,12 +203,13 @@ fn run_inner(args: ShowArgs, filter: &FilterArgs, check_account: bool) -> Result
 
     // Validate --follow against plugin capability before displaying anything
     let plugin = agents::find_plugin_for_path(&path);
-    if follow && !plugin.can_follow() {
-        return Err(format!(
-            "--follow is not supported for {} sessions",
-            plugin.id()
-        ));
-    }
+    let follow_target = if follow {
+        Some(plugin.follow_path(&path).ok_or_else(|| {
+            format!("--follow is not supported for {} sessions", plugin.id())
+        })?)
+    } else {
+        None
+    };
 
     match format {
         ShowFormat::Raw => {
@@ -244,12 +245,12 @@ fn run_inner(args: ShowArgs, filter: &FilterArgs, check_account: bool) -> Result
         ShowFormat::Tsv => unreachable!("handled by meta_fields above"),
     }
 
-    if follow {
+    if let Some(follow_target) = follow_target {
         let hl_re = match args.highlight.as_deref() {
             Some(p) => compile_highlight(p)?,
             None => None,
         };
-        run_follow(&path, plugin, hl_re.as_ref())?;
+        run_follow(&follow_target, plugin, hl_re.as_ref())?;
     }
 
     Ok(())
