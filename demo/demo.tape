@@ -28,7 +28,17 @@ Type "cd /tmp/ah-demo/projects/webapp"
 Enter
 Sleep 400ms
 
-# 1. Session listing — cwd-filtered
+# 1. Cross-agent search across all directories
+Type "ah log -a -q 'OAuth'"
+Sleep 1150ms
+Enter
+Sleep 3s
+
+Type "clear"
+Enter
+Sleep 400ms
+
+# 2. Session listing — cwd-filtered
 Type "ah log -n 3"
 Sleep 1150ms
 Enter
@@ -38,7 +48,7 @@ Type "clear"
 Enter
 Sleep 400ms
 
-# 2. Resume latest session — Claude Code launches
+# 3. Resume latest session — Claude Code launches
 Type "ah resume"
 Sleep 1150ms
 Enter
@@ -49,16 +59,6 @@ Sleep 400ms
 Type "exit"
 Enter
 Sleep 1900ms
-
-Type "clear"
-Enter
-Sleep 400ms
-
-# 3. Cross-agent search
-Type "ah log -a -q 'OAuth'"
-Sleep 1150ms
-Enter
-Sleep 3s
 
 Type "clear"
 Enter

@@ -6,11 +6,31 @@
 
 Read-only by default. `ah` works directly on agent session files, lets you search and inspect them, and only executes when you explicitly run `resume`.
 
+```bash
+brew install nihen/tap/ah        # macOS / Linux (Homebrew)
+cargo install ah-cli             # Cargo (see Installation below for binaries)
+```
+
 ## Demo
 
 ![Demo](demo/demo.svg)
 
 ## Quick Look
+
+Don't remember whether yesterday's fix was in Claude Code, Codex, or Cursor? Search across every agent and directory, or pick a session interactively with transcript preview (via [fzf](https://github.com/junegunn/fzf) or compatible finder) and jump straight back in:
+
+```console
+$ ah resume -a -i
+```
+
+Full-text search across all directories (piped output is plain TSV). `-q` searches the conversation — user and assistant messages plus tool calls (commands, arguments, file paths) and tool output — not JSON keys or injected instructions. Use `-p` to search only your prompts, or `--raw-search` to match the raw session files including metadata:
+
+```console
+$ ah log -a -q "OAuth" | head -3
+claude  my-webapp    2026-03-23 18:00  implement OAuth2 authentication flow  ...implement OAuth2 auth...          a1b2c3d4-5e6f-7a8b-9c0d-e1f2a3b4c5d6
+cursor  my-webapp    2026-03-23 14:22  fix memory leak in worker pool        ...reviewing the OAuth token...      e5f6a7b8-9c0d-1e2f-3a4b-5c6d7e8f9a0b
+codex   api-server   2026-03-22 11:30  add Redis caching layer              ...cache OAuth tokens with 1h TTL... sess_7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b
+```
 
 On a TTY, `ah log` outputs in `git log` style with auto-pager. Defaults to current directory:
 
@@ -34,7 +54,7 @@ Date:     2026-03-23 12:15 - 2026-03-23 14:22
     fix memory leak in worker pool
 ```
 
-Pick a session ID from the log and resume it — `ah` launches the original agent's resume command (e.g. `claude --resume`):
+Resume the latest session in the current directory with `ah resume`, pick interactively with `ah resume -i`, or pass a session ID — `ah` launches the original agent's resume command (e.g. `claude --resume`):
 
 ```console
 $ ah resume a1b2c3d4-5e6f-7a8b-9c0d-e1f2a3b4c5d6
@@ -45,21 +65,6 @@ Want the exact command first without executing anything?
 ```console
 $ ah resume --print a1b2c3d4-5e6f-7a8b-9c0d-e1f2a3b4c5d6
 cd '/home/user/src/my-webapp' && 'claude' '--resume' 'a1b2c3d4-5e6f-7a8b-9c0d-e1f2a3b4c5d6'
-```
-
-Or browse and filter sessions with `-i` (via [fzf](https://github.com/junegunn/fzf) or compatible finder, with transcript preview):
-
-```console
-$ ah resume -i
-```
-
-Full-text search across all directories (piped output is plain TSV). `-q` searches the conversation — user and assistant messages plus tool calls (commands, arguments, file paths) and tool output — not JSON keys or injected instructions. Use `-p` to search only your prompts, or `--raw-search` to match the raw session files including metadata:
-
-```console
-$ ah log -a -q "OAuth" | head -3
-claude  my-webapp    2026-03-23 18:00  implement OAuth2 authentication flow  ...implement OAuth2 auth...          a1b2c3d4-5e6f-7a8b-9c0d-e1f2a3b4c5d6
-cursor  my-webapp    2026-03-23 14:22  fix memory leak in worker pool        ...reviewing the OAuth token...      e5f6a7b8-9c0d-1e2f-3a4b-5c6d7e8f9a0b
-codex   api-server   2026-03-22 11:30  add Redis caching layer              ...cache OAuth tokens with 1h TTL... sess_7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b
 ```
 
 Find the actual passages instead of just the sessions:
@@ -337,7 +342,7 @@ Enable only the providers you use in `~/.ahrc`. Use `ah -a log -o agent,origin,c
 
 ## Features
 
-- **Cross-agent** — one tool for 8 agents (see `ah list-agents`)
+- **Cross-agent** — one tool for 12 agents (see `ah list-agents`)
 - **Zero-config** — scans the standard session locations for each supported CLI
 - **Fast** — parallel file collection with [rayon](https://github.com/rayon-rs/rayon), regex search via [memmap2](https://github.com/RazrFalcon/memmap2-rs), no subprocesses for search/parsing
 - **Resume-friendly** — `ah resume` and `ah show` can target the latest matching session without pasting IDs
