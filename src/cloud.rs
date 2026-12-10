@@ -656,10 +656,73 @@ fn refresh_page(
     Ok(())
 }
 
+/// Set on the background process that refreshes Cloud caches for an
+/// ordinary `ah log`; its value is the `--agent` filter (empty for none).
+const WORKER_ENV: &str = "AH_CLOUD_REFRESH_WORKER";
+
+/// Runs the background refresh when this process is one, and reports
+/// whether it was.
+pub fn run_background_worker() -> bool {
+    let Some(agent) = std::env::var_os(WORKER_ENV) else {
+        return false;
+    };
+    let agent = agent.to_str().filter(|a| !a.is_empty());
+    providers::pin_claude_account(agent);
+    refresh_now(false, agent, false);
+    true
+}
+
+/// Brings the Cloud caches `ah log` reads up to date. `--refresh` waits for
+/// the update and reports failures. An ordinary run shows the saved history
+/// at once and leaves the update to a detached process, so a slow or
+/// unreachable service never delays the listing; what it fetches appears
+/// from the next run on.
 pub fn refresh_for_log(offline: bool, force: bool, agent: Option<&str>) {
     if offline || !may_contact_cloud() {
         return;
     }
+    if force || !cfg!(unix) {
+        refresh_now(force, agent, true);
+        return;
+    }
+    // A missing login is reported here, where it can be seen.
+    if can_fetch()
+        && agent.is_none_or(|a| a == "codex")
+        && let Err(e) = source()
+    {
+        eprintln!(
+            "Warning: Codex Cloud (tasks): {} (using saved history)",
+            crate::output::sanitize_multiline(e)
+        );
+    }
+    let legacy = can_fetch() && source().is_ok() && agent.is_none_or(|a| a == "codex");
+    if legacy || providers::active(agent).iter().any(|s| s.due(false)) {
+        spawn_worker(agent);
+    }
+}
+
+#[cfg(unix)]
+fn spawn_worker(agent: Option<&str>) {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    // Its own process group keeps a Ctrl-C at the pager from cutting a
+    // write short; the cache locks keep concurrent workers apart.
+    let _ = Command::new(exe)
+        .env(WORKER_ENV, agent.unwrap_or(""))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+}
+
+#[cfg(not(unix))]
+fn spawn_worker(_: Option<&str>) {}
+
+fn refresh_now(force: bool, agent: Option<&str>, report: bool) {
     let legacy = can_fetch()
         && agent.is_none_or(|a| a == "codex")
         && crate::config::active_agents().any(|a| a.id == "codex");
@@ -689,7 +752,8 @@ pub fn refresh_for_log(offline: bool, force: bool, agent: Option<&str>) {
                 if let Err(e) = refresh(
                     force,
                     (Instant::now() + if force { budget } else { BUDGET }).min(end),
-                ) {
+                ) && report
+                {
                     eprintln!(
                         "Warning: Codex Cloud (tasks): {} (using saved history)",
                         crate::output::sanitize_multiline(e)
@@ -699,7 +763,9 @@ pub fn refresh_for_log(offline: bool, force: bool, agent: Option<&str>) {
         }
         for source in sources {
             scope.spawn(move || {
-                if let Err(e) = source.refresh(force, end) {
+                if let Err(e) = source.refresh(force, end)
+                    && report
+                {
                     eprintln!(
                         "Warning: {}: {} (using saved history)",
                         source.name(),
