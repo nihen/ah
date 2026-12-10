@@ -1253,3 +1253,46 @@ esac
     assert_eq!(refreshed.stdout, fallback.stdout);
     assert!(String::from_utf8_lossy(&fallback.stderr).contains("not refreshed"));
 }
+
+#[test]
+fn an_ordinary_log_does_not_wait_for_a_slow_cloud_service() {
+    const THREAD: &str = "66666666-6666-6666-6666-666666666666";
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let script = format!(
+        r#"#!/bin/sh
+req=$(cat)
+case "$req" in
+  *'"id":null'*)
+    sleep 2
+    printf '%s' '{{"data":[{{"id":"{THREAD}","name":"Slow","created":1700000000,"updated":1700000001}}],"nextCursor":null}}'
+    ;;
+  *)
+    printf '{{"id":"{THREAD}","messages":[{{"role":"user","text":"question"}},{{"role":"assistant","text":"answer"}}],"nextCursor":null}}'
+    ;;
+esac
+"#
+    );
+    let codex = codex_cloud_home(home, &script);
+    let started = std::time::Instant::now();
+    let out = ah_in(home, &codex, &["-a", "log", "-o", "id"]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1500),
+        "log waited {:?} for the Cloud service",
+        started.elapsed()
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(THREAD));
+    // The detached update makes the conversation appear in a later run.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let out = ah_in(home, &codex, &["-a", "log", "--offline", "-o", "id"]);
+        if String::from_utf8_lossy(&out.stdout).contains(THREAD) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the background update did not save the conversation"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}

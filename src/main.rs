@@ -46,6 +46,9 @@ fn main() {
 
     let home = canonical_home();
     config::init(&home);
+    if cloud::run_background_worker() {
+        return;
+    }
 
     let cli = Cli::parse();
 
