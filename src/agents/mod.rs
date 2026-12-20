@@ -344,6 +344,12 @@ pub trait AgentPlugin: Sync {
         self.resolve_title(path, home)
     }
 
+    /// Reject impossible id prefixes from the path alone. A possible match
+    /// still needs the normal session id lookup and validation.
+    fn may_match_session_id(&self, _path: &Path, _prefix: &str) -> bool {
+        true
+    }
+
     /// Session id shown as `id` and matched by id lookups. Defaults to the
     /// resume id; a session that cannot be resumed (e.g. a Claude subagent)
     /// can still have an id of its own.

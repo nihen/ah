@@ -265,6 +265,14 @@ impl AgentPlugin for RovoPlugin {
         self.session(path)?.title.clone()
     }
 
+    fn may_match_session_id(&self, path: &Path, prefix: &str) -> bool {
+        // read_session requires the context id to equal the directory UUID.
+        path.parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .is_some_and(|id| id.starts_with(prefix))
+    }
+
     fn resolve_resume_id(&self, path: &Path, _home: &Path) -> Option<String> {
         Some(self.session(path)?.id.clone())
     }
@@ -279,6 +287,17 @@ impl AgentPlugin for RovoPlugin {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn id_prefilter_uses_only_the_parent_uuid() {
+        let id = "08d49ef2-7d64-431f-be89-5e0f334c781a";
+        let path = Path::new(id).join("session_context.json");
+        assert!(PLUGIN.may_match_session_id(&path, id));
+        assert!(PLUGIN.may_match_session_id(&path, "08d49ef2"));
+        assert!(!PLUGIN.may_match_session_id(&path, "08D49EF2"));
+        assert!(!PLUGIN.may_match_session_id(&path, "7d64"));
+        assert!(!PLUGIN.may_match_session_id(&path, "session"));
+    }
 
     #[test]
     fn discovery_only_stats_the_pair_before_selection() {

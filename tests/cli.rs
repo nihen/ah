@@ -3398,7 +3398,7 @@ fn rovo_opt_in_search_show_and_resume() {
             .stderr(predicate::str::contains("No sessions found"));
     }
     let relative = format!(".rovo/sessions/{id}/session_context.json");
-    for session in [id, relative.as_str()] {
+    for session in [id, &id[..8], relative.as_str()] {
         for args in [vec!["show"], vec!["show", "--raw"]] {
             ah_opencode(&home)
                 .current_dir(&home)
@@ -3443,6 +3443,12 @@ fn rovo_opt_in_search_show_and_resume() {
     fs::write(other.join("metadata.json"), "{}").unwrap();
     let partial = other.join("session_context.json");
     fs::write(&partial, "{").unwrap();
+    // A matching directory alone cannot supply a valid session id.
+    ah_opencode(&home)
+        .args(["show", "-o", "id", "11111111"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("No session found for id"));
     fs::OpenOptions::new()
         .write(true)
         .open(&partial)

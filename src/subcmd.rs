@@ -437,6 +437,9 @@ fn resolve_by_id(id: &str, home: &Path, agent: Option<&str>) -> Result<PathBuf, 
                 return None;
             }
             let plugin = agents::find_plugin_for_path(fpath);
+            if !plugin.may_match_session_id(fpath, id) {
+                return None;
+            }
             let mut fields =
                 resolver::resolve_fields(fpath, plugin, *mtime, home, &resolve_fields, &opts);
             let v = fields.remove(&Field::Id).filter(|v| v.starts_with(id))?;
