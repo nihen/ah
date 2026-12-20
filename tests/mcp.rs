@@ -741,6 +741,58 @@ fn search_then_show_at_position() {
 }
 
 #[test]
+fn show_relative_rovo_session_uses_the_filtered_transcript() {
+    let home = Home::new();
+    let dir = home.path().join(".rovo/sessions").join(SESSION_ID);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        home.path().join(".ahrc"),
+        "[agents.rovo]\nextra_patterns = [\"~/.rovo/sessions/*/session_context.json\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("metadata.json"),
+        r#"{"workspace_path":"/srv/garden"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("session_context.json"),
+        json!({
+            "id":SESSION_ID,
+            "prompts":["Find flowers"],
+            "message_history":[{"kind":"request","parts":[
+                {"part_kind":"user-prompt","content":"private context"},
+                {"part_kind":"user-prompt","content":"Find flowers"}
+            ]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // The Claude fixture shares this ID. A file reference is still unambiguous.
+    let path = format!("./.rovo/sessions/{SESSION_ID}/session_context.json");
+    let out = home.batch(
+        &[],
+        &[
+            init(),
+            call(1, "show", json!({"session": path, "format":"json"})),
+            call(2, "show", json!({"session": path})),
+        ],
+    );
+    assert_eq!(structured(&out, 1)["session"]["agent"], "rovo");
+    assert_eq!(
+        structured(&out, 1)["messages"],
+        json!([{"role":"user","text":"Find flowers"}])
+    );
+    assert!(
+        structured(&out, 2)["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Find flowers")
+    );
+    assert!(!json!(out).to_string().contains("private context"));
+}
+
+#[test]
 fn show_formats_and_truncation() {
     let home = Home::new();
     let out = home.batch(

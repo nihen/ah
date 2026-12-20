@@ -312,7 +312,7 @@ pub fn resolve_session_ref_of(
     // Try as file path
     let pb = PathBuf::from(s);
     if session_exists(&pb) {
-        return crate::cloud::validate_cache_ref(pb, home);
+        return resolve_file_ref(pb, home);
     }
 
     // Strip surrounding quotes (e.g. from fzf preview passing shell-quoted paths)
@@ -320,7 +320,7 @@ pub fn resolve_session_ref_of(
     if unquoted != s {
         let pb = PathBuf::from(unquoted);
         if session_exists(&pb) {
-            return crate::cloud::validate_cache_ref(pb, home);
+            return resolve_file_ref(pb, home);
         }
     }
 
@@ -332,7 +332,7 @@ pub fn resolve_session_ref_of(
     if unescaped != unquoted {
         let pb = PathBuf::from(&unescaped);
         if session_exists(&pb) {
-            return crate::cloud::validate_cache_ref(pb, home);
+            return resolve_file_ref(pb, home);
         }
         if let Ok(p) = resolve_by_id(&unescaped, home, agent) {
             return Ok(p);
@@ -349,6 +349,36 @@ pub fn resolve_session_ref_of(
         }
         Err(err)
     })
+}
+
+/// Rovo's opt-in path markers are absolute. Keep the lexical path for its
+/// regular-file checks, including when the caller is inside the UUID folder.
+fn resolve_file_ref(path: PathBuf, home: &Path) -> Result<PathBuf, String> {
+    let path = crate::cloud::validate_cache_ref(path, home)?;
+    if !config::agents()
+        .iter()
+        .any(|a| a.plugin.id() == "rovo" && !a.path_markers.is_empty())
+    {
+        return Ok(path);
+    }
+    let absolute = std::path::absolute(&path).map_err(|err| err.to_string())?;
+    if agents::find_plugin_for_path(&absolute).id() == "rovo" {
+        return Ok(absolute);
+    }
+
+    // A parent traversal or alias can hide the configured prefix. Don't let
+    // an alias fall through to an unfiltered reader or resolve away a link
+    // that the Rovo plugin would reject on the caller's original path.
+    if let Ok(target) = std::fs::canonicalize(&absolute) {
+        let plugin = agents::find_plugin_for_path(&target);
+        if plugin.id() == "rovo" {
+            if plugin.session_mtime(&absolute).is_none() {
+                return Err("Invalid Rovo session path".into());
+            }
+            return Ok(target);
+        }
+    }
+    Ok(path)
 }
 
 /// A session reference exists as a file, or as a virtual session of a plugin
@@ -619,6 +649,7 @@ mod tests {
 
     #[test]
     fn resolve_session_ref_prefers_literal_path_over_decoded() {
+        crate::config::init(&crate::agents::common::canonical_home());
         // Raw paths from non-`ah` producers (e.g. `echo /tmp/foo\\tbar |
         // ah show` where the literal `\t` is part of the file name) must
         // resolve before the TSV-decoded fallback runs, so a real on-disk

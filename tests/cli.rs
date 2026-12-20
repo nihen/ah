@@ -3397,14 +3397,19 @@ fn rovo_opt_in_search_show_and_resume() {
             .failure()
             .stderr(predicate::str::contains("No sessions found"));
     }
-    for args in [vec!["show", id], vec!["show", "--raw", id]] {
-        ah_opencode(&home)
-            .args(args)
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("Find bluebells"))
-            .stdout(predicate::str::contains("Try hyacinths"))
-            .stdout(predicate::str::contains("private").not());
+    let relative = format!(".rovo/sessions/{id}/session_context.json");
+    for session in [id, relative.as_str()] {
+        for args in [vec!["show"], vec!["show", "--raw"]] {
+            ah_opencode(&home)
+                .current_dir(&home)
+                .args(args)
+                .arg(session)
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("Find bluebells"))
+                .stdout(predicate::str::contains("Try hyacinths"))
+                .stdout(predicate::str::contains("private").not());
+        }
     }
     ah_opencode(&home)
         .args(["resume", "--print", id])
@@ -3413,6 +3418,23 @@ fn rovo_opt_in_search_show_and_resume() {
         .stdout(format!(
             "cd '/srv/garden' && 'rovo' 'run' '--restore' '{id}'\n"
         ));
+
+    ah_opencode(&home)
+        .current_dir(&dir)
+        .args(["show", "-o", "agent,id", "session_context.json"])
+        .assert()
+        .success()
+        .stdout(format!("rovo\t{id}\n"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&relative, home.join("alias.json")).unwrap();
+        ah_opencode(&home)
+            .current_dir(&home)
+            .args(["show", "--raw", "alias.json"])
+            .assert()
+            .failure()
+            .stdout("");
+    }
 
     // The limit ranks files, not valid sessions. A newer, partially saved
     // pair consumes its scan slot but never yields an empty metadata row.
