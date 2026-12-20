@@ -3318,6 +3318,103 @@ fn dsh_sessions_are_decoded_listed_and_shown() {
         ));
 }
 
+// ─── Rovo CLI ────────────────────────────────────────────────────
+
+#[test]
+fn rovo_opt_in_search_show_and_resume() {
+    let tmp = TempDir::new().unwrap();
+    let home = fs::canonicalize(tmp.path()).unwrap();
+    let id = "08d49ef2-7d64-431f-be89-5e0f334c781a";
+    let dir = home.join(".rovo/sessions").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("metadata.json"),
+        r#"{"workspace_path":"/srv/garden","title":"Flowers","extra":"private metadata"}"#,
+    )
+    .unwrap();
+    let context = serde_json::json!({
+        "id": id, "prompts":["Find bluebells"], "message_history":[
+            {"kind":"response","parts":[{"part_kind":"text","content":"private setup"}]},
+            {"kind":"request","parts":[
+                {"part_kind":"system-prompt","content":"private instructions"},
+                {"part_kind":"user-prompt","content":"private workplace context"},
+                {"part_kind":"user-prompt","content":"Find bluebells","timestamp":"2026-01-01T00:00:00Z"},
+                {"part_kind":"tool-return","content":"private output"}
+            ]},
+            {"kind":"response","timestamp":"2026-01-01T00:00:03Z","parts":[
+                {"part_kind":"thinking","content":"private reasoning"},
+                {"part_kind":"tool-call","content":"private command"},
+                {"part_kind":"text","content":"Try hyacinths"}
+            ]}
+        ]
+    });
+    fs::write(dir.join("session_context.json"), context.to_string()).unwrap();
+    let list = || {
+        let mut cmd = ah_opencode(&home);
+        cmd.args(["log", "-a", "--agent", "rovo", "-o", "id"]);
+        cmd
+    };
+    list()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("No sessions found"));
+    fs::write(
+        home.join(".ahrc"),
+        "[agents.rovo]\nextra_patterns = [\"~/.rovo/sessions/*/session_context.json\"]\n",
+    )
+    .unwrap();
+    ah_opencode(&home)
+        .args([
+            "log",
+            "-a",
+            "-o",
+            "agent,id,project,cwd,title,turns,prompt_times",
+        ])
+        .assert()
+        .success()
+        .stdout(format!(
+            "rovo\t{id}\tgarden\t/srv/garden\tFlowers\t1\t[1767225600]\n"
+        ));
+    list()
+        .args(["-p", "-q", "bluebells"])
+        .assert()
+        .success()
+        .stdout(format!("{id}\n"));
+    list()
+        .args(["-p", "-q", "hyacinths"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("No sessions found"));
+    list()
+        .args(["-q", "hyacinths"])
+        .assert()
+        .success()
+        .stdout(format!("{id}\n"));
+    for mode in [vec!["-q", "private"], vec!["--raw-search", "-q", "private"]] {
+        list()
+            .args(mode)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("No sessions found"));
+    }
+    for args in [vec!["show", id], vec!["show", "--raw", id]] {
+        ah_opencode(&home)
+            .args(args)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Find bluebells"))
+            .stdout(predicate::str::contains("Try hyacinths"))
+            .stdout(predicate::str::contains("private").not());
+    }
+    ah_opencode(&home)
+        .args(["resume", "--print", id])
+        .assert()
+        .success()
+        .stdout(format!(
+            "cd '/srv/garden' && 'rovo' 'run' '--restore' '{id}'\n"
+        ));
+}
+
 // ─── Terminal control sequences in session data ───────────────────
 
 const HOSTILE: &str = "RED\u{1b}[31m \u{1b}]8;;https://evil.example\u{7}link\u{1b}]8;;\u{7} \u{1b}]52;c;QUJD\u{7}\u{1b}]52;c;QUJD\u{1b}\\\u{9b}2J safe\rFAKE\r\n日本語 **md**";

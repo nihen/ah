@@ -1054,7 +1054,7 @@ fn agent_and_list_agents_tools() {
     );
     for id in [
         "codex", "gemini", "copilot", "cursor", "agy", "grok", "opencode", "pi", "dsh", "muse",
-        "grokbot",
+        "grokbot", "rovo",
     ] {
         assert!(agents.iter().any(|a| a["id"] == json!(id)), "{id}");
     }

@@ -305,6 +305,7 @@ A prompt counts on the local day it was sent, and a session counts when it has a
 | DeepSeek Harness (dsh) | ✓ | ✓ | ✓ | ✓² | ✓¹ | ✓ | ✓ |
 | Muse | ✓ | ✓ | ✓ | | | | ✓ |
 | Grok Bot | ✓ | △⁴ | △⁴ | | | | |
+| [Rovo CLI (opt-in)](#rovo-cli) | ✓ | ✓ | ✓ | ✓ | | | |
 
 Running detection reads each agent's own bookkeeping: Claude's `sessions/<pid>.json` (checking `procStart` so a reused PID is not reported), Grok's `active_sessions.json`, Copilot's `session-state/<id>/inuse.<pid>.lock`, Codex's `thread-writer-locks/<id>.lock`, Antigravity's `presence/<id>.lock`, DeepSeek Harness's `sessions/--<cwd>--/<id>/session.lock`, and the SQLite connection cursor-agent keeps open on a chat's `store.db`. ¹ Codex, Antigravity, Cursor and DeepSeek Harness are detected on Linux only, from the kernel lock table (`/proc/locks`); the PID is the lock holder (for the Codex TUI, the Codex app-server). ³ opencode 2 only: a session counts as running while a turn is in progress in its service (`time_busy` / `time_idle` in `session_v2`, with the service alive), or, on Linux, while a client started with `--session <id>` is alive. An idle TUI that picked its session itself is not detected. Gemini and Pi leave no record of the session a live process has open, so they are not detected. Running detection needs a PID liveness check, which is not implemented on Windows.
 
@@ -931,7 +932,7 @@ ah_path = "/usr/local/bin/ah"      # path to ah binary on remote (optional, defa
 |-------|----------|-------------|
 | `disabled` | No | Set to `true` to hide this agent from all commands |
 | `extra_patterns` | No | Additional glob patterns to scan (built-in agents only) |
-| `plugin` | Yes* | Parser to use: `claude`, `codex`, `gemini`, `copilot`, `cursor`, `agy`, `grok`, `opencode`, `pi`, `dsh`, `muse`, `grokbot` (*required for custom agents) |
+| `plugin` | Yes* | Parser to use: `claude`, `codex`, `gemini`, `copilot`, `cursor`, `agy`, `grok`, `opencode`, `pi`, `dsh`, `muse`, `grokbot`, `rovo` (*required for custom agents) |
 | `file_patterns` | Yes* | Glob patterns for session files (*required for custom agents) |
 
 All glob patterns must start with `~/` or `/` (absolute paths only). `~` is expanded to the home directory.
@@ -960,7 +961,7 @@ plugin = "claude"
 file_patterns = ["~/.mybot/sessions/*.jsonl"]
 ```
 
-The `plugin` field tells `ah` how to parse the session files. Available plugins: `claude`, `codex`, `gemini`, `copilot`, `cursor`, `agy`, `grok`, `opencode`, `pi`, `dsh`, `muse`, `grokbot`.
+The `plugin` field tells `ah` how to parse the session files. Available plugins: `claude`, `codex`, `gemini`, `copilot`, `cursor`, `agy`, `grok`, `opencode`, `pi`, `dsh`, `muse`, `grokbot`, `rovo`.
 
 ### Remote hosts
 
@@ -987,6 +988,19 @@ ah log --remote mydev              # include sessions from mydev
 ah log -A                          # include all configured remotes
 ah log -A -q "deploy"              # search across local + all remotes
 ```
+
+### Rovo CLI
+
+[Rovo CLI](https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta) stores workplace context alongside the conversation. To include its local sessions, add this to `~/.ahrc`:
+
+```toml
+[agents.rovo]
+extra_patterns = ["~/.rovo/sessions/*/session_context.json"]
+```
+
+Use `ah -a log --agent rovo` to list sessions. Each UUID directory needs a matching `session_context.json` and `metadata.json` with a consistent absolute workspace. `ah resume <id>` runs `rovo run --restore <id>` in that workspace. The standalone CLI must have access to the session.
+
+Only user prompts matching the recorded `prompts` list and subsequent assistant text are shown and searched. Even `ah show --raw` and `--raw-search` use a filtered JSON line per message (role, text and time in Unix seconds). Injected prompts outside that list, system messages, reasoning and tools are omitted. Titles and visible messages can still contain sensitive information.
 
 ### Personal agents (Muse, Grok Bot)
 

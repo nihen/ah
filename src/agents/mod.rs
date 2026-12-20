@@ -13,6 +13,7 @@ mod grokbot;
 mod muse;
 mod opencode;
 mod pi;
+mod rovo;
 mod zstd_log;
 
 use std::fs;
@@ -487,7 +488,7 @@ impl AgentPlugin for UnknownPlugin {
 }
 
 static UNKNOWN_PLUGIN: UnknownPlugin = UnknownPlugin;
-static PLUGINS: [&'static dyn AgentPlugin; 12] = [
+static PLUGINS: [&'static dyn AgentPlugin; 13] = [
     &claude::PLUGIN,
     &codex::PLUGIN,
     &gemini::PLUGIN,
@@ -500,6 +501,7 @@ static PLUGINS: [&'static dyn AgentPlugin; 12] = [
     &dsh::PLUGIN,
     &muse::PLUGIN,
     &grokbot::PLUGIN,
+    &rovo::PLUGIN,
 ];
 
 pub fn all_plugins() -> &'static [&'static dyn AgentPlugin] {
@@ -577,6 +579,7 @@ mod tests {
         assert_eq!(find_plugin("dsh").unwrap().id(), "dsh");
         assert_eq!(find_plugin("muse").unwrap().id(), "muse");
         assert_eq!(find_plugin("grokbot").unwrap().id(), "grokbot");
+        assert_eq!(find_plugin("rovo").unwrap().id(), "rovo");
         assert!(find_plugin("foobar").is_none());
     }
 
