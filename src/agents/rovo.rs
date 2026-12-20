@@ -1,10 +1,11 @@
 //! Rovo CLI keeps a rewritable session_context.json and metadata.json in a
 //! UUID directory. Context includes workplace data, so discovery is opt-in
 //! and even raw reads use a projection of just the conversation.
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
@@ -16,8 +17,13 @@ use super::common::{SessionBytes, canonicalize_if_exists, strip_home};
 use super::entries::{RecordVisitor, SearchKind};
 use super::{AgentPlugin, Message, MessageRole};
 
-pub static PLUGIN: RovoPlugin = RovoPlugin;
-pub struct RovoPlugin;
+pub static PLUGIN: RovoPlugin = RovoPlugin { selected: None };
+pub struct RovoPlugin {
+    selected: Option<(PathBuf, Session)>,
+}
+
+const METADATA_LIMIT: u64 = 256 << 10;
+const CONTEXT_LIMIT: u64 = 64 << 20;
 
 static UUID: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$").unwrap()
@@ -54,19 +60,25 @@ struct Part {
     timestamp: Option<Value>,
 }
 
+#[derive(Clone)]
 struct Session {
     id: String,
     cwd: String,
     title: Option<String>,
-    modified: SystemTime,
     messages: Vec<Message>,
 }
 
-// Bound both parts, including a snapshot that grows during the read.
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Option<(T, SystemTime)> {
-    if !fs::symlink_metadata(path).ok()?.is_file() {
+fn file_mtime(path: &Path, limit: u64) -> Option<SystemTime> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > limit {
         return None;
     }
+    meta.modified().ok()
+}
+
+// Bound both parts, including a snapshot that grows during the read.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Option<T> {
+    file_mtime(path, limit)?;
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -86,10 +98,10 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Option<
     {
         return None;
     }
-    Some((serde_json::from_slice(&bytes).ok()?, meta.modified().ok()?))
+    serde_json::from_slice(&bytes).ok()
 }
 
-fn read_session(path: &Path) -> Option<Session> {
+fn session_dir(path: &Path) -> Option<(&Path, &str)> {
     let dir = path.parent()?;
     let id = dir.file_name()?.to_str()?;
     if path.file_name()? != "session_context.json"
@@ -99,8 +111,13 @@ fn read_session(path: &Path) -> Option<Session> {
     {
         return None;
     }
-    let (meta, updated) = read_json::<Metadata>(&dir.join("metadata.json"), 256 << 10)?;
-    let (ctx, modified) = read_json::<Context>(path, 64 << 20)?;
+    Some((dir, id))
+}
+
+fn read_session(path: &Path) -> Option<Session> {
+    let (dir, id) = session_dir(path)?;
+    let meta = read_json::<Metadata>(&dir.join("metadata.json"), METADATA_LIMIT)?;
+    let ctx = read_json::<Context>(path, CONTEXT_LIMIT)?;
     if ctx.id != id || meta.id.is_some_and(|value| value != id) {
         return None;
     }
@@ -150,9 +167,17 @@ fn read_session(path: &Path) -> Option<Session> {
             .title
             .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|s| !s.is_empty()),
-        modified: updated.max(modified),
         messages,
     })
+}
+
+impl RovoPlugin {
+    fn session(&self, path: &Path) -> Option<Cow<'_, Session>> {
+        match &self.selected {
+            Some((selected, session)) => (selected == path).then_some(Cow::Borrowed(session)),
+            None => read_session(path).map(Cow::Owned),
+        }
+    }
 }
 
 impl AgentPlugin for RovoPlugin {
@@ -177,7 +202,16 @@ impl AgentPlugin for RovoPlugin {
     }
 
     fn session_mtime(&self, path: &Path) -> Option<SystemTime> {
-        Some(read_session(path)?.modified)
+        let (dir, _) = session_dir(path)?;
+        let updated = file_mtime(&dir.join("metadata.json"), METADATA_LIMIT)?;
+        Some(updated.max(file_mtime(path, CONTEXT_LIMIT)?))
+    }
+
+    fn prepare_session(&self, path: &Path) -> Result<Option<Box<dyn AgentPlugin>>, String> {
+        let session = read_session(path).ok_or("Invalid Rovo session")?;
+        Ok(Some(Box::new(Self {
+            selected: Some((path.to_owned(), session)),
+        })))
     }
 
     fn cheap_session_bytes(&self, _path: &Path) -> bool {
@@ -186,7 +220,7 @@ impl AgentPlugin for RovoPlugin {
 
     fn session_bytes(&self, path: &Path) -> Option<SessionBytes> {
         let mut bytes = Vec::new();
-        for message in read_session(path)?.messages {
+        for message in &self.session(path)?.messages {
             let role = match message.role {
                 MessageRole::User => "user",
                 MessageRole::Assistant => "assistant",
@@ -203,9 +237,9 @@ impl AgentPlugin for RovoPlugin {
     }
 
     fn iter_messages(&self, path: &Path, visit: &mut dyn FnMut(Message) -> bool) {
-        if let Some(session) = read_session(path) {
-            for message in session.messages {
-                if !visit(message) {
+        if let Some(session) = self.session(path) {
+            for message in &session.messages {
+                if !visit(message.clone()) {
                     break;
                 }
             }
@@ -219,7 +253,7 @@ impl AgentPlugin for RovoPlugin {
     }
 
     fn resolve_cwd(&self, path: &Path, _home: &Path) -> Option<String> {
-        Some(canonicalize_if_exists(&read_session(path)?.cwd))
+        Some(canonicalize_if_exists(&self.session(path)?.cwd))
     }
 
     fn resolve_project(&self, path: &Path, home: &Path) -> Option<String> {
@@ -228,11 +262,11 @@ impl AgentPlugin for RovoPlugin {
     }
 
     fn resolve_title(&self, path: &Path, _home: &Path) -> Option<String> {
-        read_session(path)?.title
+        self.session(path)?.title.clone()
     }
 
     fn resolve_resume_id(&self, path: &Path, _home: &Path) -> Option<String> {
-        Some(read_session(path)?.id)
+        Some(self.session(path)?.id.clone())
     }
 
     fn resume_args(&self, path: &Path, home: &Path) -> Option<Vec<String>> {
@@ -247,6 +281,39 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn discovery_only_stats_the_pair_before_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("08d49ef2-7d64-431f-be89-5e0f334c781a");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("session_context.json");
+        let meta = dir.join("metadata.json");
+        // Both are present, but neither is valid JSON. The collector must
+        // still be able to rank the pair without decoding either file.
+        fs::write(&path, [0xff]).unwrap();
+        assert!(PLUGIN.session_mtime(&path).is_none());
+        fs::write(&meta, [0xff]).unwrap();
+        let stamp = |file: &Path, seconds| {
+            let updated = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(updated)
+                .unwrap();
+            updated
+        };
+        stamp(&path, 1000);
+        let newer = stamp(&meta, 2000);
+        assert_eq!(PLUGIN.session_mtime(&path), Some(newer));
+        let latest = stamp(&path, 3000);
+        assert_eq!(PLUGIN.session_mtime(&path), Some(latest));
+        assert!(PLUGIN.prepare_session(&path).is_err());
+        assert!(PLUGIN.session_bytes(&path).is_none());
+        fs::write(&meta, "").unwrap();
+        assert!(PLUGIN.session_mtime(&path).is_none());
+    }
+
+    #[test]
     fn require_consistent_regular_files_on_every_read() {
         let tmp = tempfile::tempdir().unwrap();
         let id = "08d49ef2-7d64-431f-be89-5e0f334c781a";
@@ -257,7 +324,7 @@ mod tests {
         let ctx = json!({"id":id, "workspace_path":tmp.path(),"prompts":["find"],
             "message_history":[{"kind":"request","parts":[{"part_kind":"user-prompt","content":"find"}]}]});
         let rejected = || {
-            assert!(PLUGIN.session_mtime(&path).is_none());
+            assert!(PLUGIN.prepare_session(&path).is_err());
             assert!(PLUGIN.session_bytes(&path).is_none());
             assert!(PLUGIN.resume_args(&path, tmp.path()).is_none());
         };
@@ -286,6 +353,7 @@ mod tests {
             fs::write(&other, ctx.to_string()).unwrap();
             fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink(other, &path).unwrap();
+            assert!(PLUGIN.session_mtime(&path).is_none());
             rejected();
         }
     }

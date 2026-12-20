@@ -145,6 +145,13 @@ pub trait AgentPlugin: Sync {
         fs::metadata(path).and_then(|m| m.modified()).ok()
     }
 
+    /// Validate a selected session after discovery, before resolving fields.
+    /// A plugin may provide a read-scoped view to share an expensive projection
+    /// across search and field lookups. None keeps the usual plugin.
+    fn prepare_session(&self, _path: &Path) -> Result<Option<Box<dyn AgentPlugin>>, String> {
+        Ok(None)
+    }
+
     fn session_created(&self, path: &Path) -> Option<SystemTime> {
         fs::metadata(path).and_then(|m| m.created()).ok()
     }

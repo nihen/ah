@@ -3413,6 +3413,36 @@ fn rovo_opt_in_search_show_and_resume() {
         .stdout(format!(
             "cd '/srv/garden' && 'rovo' 'run' '--restore' '{id}'\n"
         ));
+
+    // The limit ranks files, not valid sessions. A newer, partially saved
+    // pair consumes its scan slot but never yields an empty metadata row.
+    let other = home.join(".rovo/sessions/11111111-1111-4111-8111-111111111111");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("metadata.json"), "{}").unwrap();
+    let partial = other.join("session_context.json");
+    fs::write(&partial, "{").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&partial)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    list()
+        .args(["-n", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("No sessions found"));
+    list()
+        .args(["-n", "2"])
+        .assert()
+        .success()
+        .stdout(format!("{id}\n"));
+    ah_opencode(&home)
+        .args(["show", "-o", "path"])
+        .arg(&partial)
+        .assert()
+        .failure()
+        .stdout("");
 }
 
 // ─── Terminal control sequences in session data ───────────────────

@@ -284,6 +284,8 @@ pub(crate) fn emit_session_meta_tsv(
     let checked = crate::cloud::validate_cache_ref(path.to_path_buf(), home)?;
     let path = checked.as_path();
     let plugin = agents::find_plugin_for_path(path);
+    let prepared = plugin.prepare_session(path)?;
+    let plugin = prepared.as_deref().unwrap_or(plugin);
     // Fail fast if the file is unreadable so scripts get a non-zero exit
     // instead of plausible-but-empty TSV values.
     let mtime = plugin.session_mtime(path).ok_or_else(|| {

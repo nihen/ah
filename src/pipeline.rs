@@ -120,19 +120,11 @@ pub fn run_pipeline(params: &PipelineParams) -> Result<PipelineResult, String> {
         .filter(|f| *f != Field::Matched)
         .collect();
 
-    // Split filters into early (cheap) and late (need full resolution).
-    // Cwd and Agent can be resolved cheaply without full field resolution.
-    let early_filter_fields: Vec<Field> = params
+    let cwd_filters: Vec<FieldFilter> = params
         .filters
         .iter()
-        .filter(|f| matches!(f.field, Field::Cwd | Field::Agent))
-        .map(|f| f.field)
-        .collect();
-    let has_early_filters = !early_filter_fields.is_empty();
-    let early_filters: Vec<&FieldFilter> = params
-        .filters
-        .iter()
-        .filter(|f| matches!(f.field, Field::Cwd | Field::Agent))
+        .filter(|f| f.field == Field::Cwd)
+        .cloned()
         .collect();
     let late_filters: Vec<&FieldFilter> = params
         .filters
@@ -188,6 +180,17 @@ pub fn run_pipeline(params: &PipelineParams) -> Result<PipelineResult, String> {
             }
 
             let plugin = agents::find_plugin_for_path(path);
+            // Path attribution alone can reject other agents, even when
+            // resolving the cwd would require parsing the session.
+            if params.filters.iter().any(|f| {
+                f.field == Field::Agent
+                    && config::find_agent_for_path(path).map_or(plugin.id(), |a| a.id.as_str())
+                        != f.value
+            }) {
+                return None;
+            }
+            let prepared = plugin.prepare_session(path).ok()?;
+            let plugin = prepared.as_deref().unwrap_or(plugin);
 
             // Mmap the search file once — shared across search, resolve_matched,
             // resolve_title, and resolve_cwd. Plugins with expensive session
@@ -198,16 +201,17 @@ pub fn run_pipeline(params: &PipelineParams) -> Result<PipelineResult, String> {
             let cheap_bytes = plugin.cheap_session_bytes(path);
             // With early filters, sessions they reject are not mapped at all
             // unless the plugin reads the cwd from these bytes.
-            let load_early = cheap_bytes && (!has_early_filters || plugin.cwd_in_session_bytes());
+            let load_early =
+                cheap_bytes && (cwd_filters.is_empty() || plugin.cwd_in_session_bytes());
             let mut mmap = if load_early {
                 plugin.session_bytes(path)
             } else {
                 None
             };
 
-            // Early field filters (cwd, agent) — cheap, before query search.
+            // Resolve cwd before query search.
             // Use mmap for cwd resolution when the search file IS the session file.
-            if has_early_filters {
+            if !cwd_filters.is_empty() {
                 let session_mmap = if is_session_file {
                     mmap.as_deref()
                 } else {
@@ -218,14 +222,12 @@ pub fn run_pipeline(params: &PipelineParams) -> Result<PipelineResult, String> {
                     plugin,
                     *mtime,
                     &home,
-                    &early_filter_fields,
+                    &[Field::Cwd],
                     &params.resolve_opts,
                     session_mmap,
                 );
-                for f in &early_filters {
-                    if early_fields.get(&f.field).map_or("", |v| v.as_str()) != f.value {
-                        return None;
-                    }
+                if !FieldFilter::matches_all(&cwd_filters, &early_fields) {
+                    return None;
                 }
             }
 

@@ -8,9 +8,7 @@ use rayon::prelude::*;
 use crate::agents;
 use crate::agents::common::{canonical_home, format_mtime};
 use crate::cli;
-use crate::cli::{
-    Field, FieldFilter, FilterArgs, ListProjectsResolvedArgs, ProjectField, SortOrder,
-};
+use crate::cli::{Field, FilterArgs, ListProjectsResolvedArgs, ProjectField, SortOrder};
 use crate::collector;
 use crate::config;
 use crate::resolver;
@@ -29,7 +27,6 @@ pub fn build_project_records(
     if files.is_empty() {
         return Err("No session files found.".to_string());
     }
-    let field_filters = FieldFilter::from_options(&filter.agent, &None);
 
     let wants = |f: ProjectField| args.fields.contains(&f) || args.sort_field == f;
     let needs_cwd = wants(ProjectField::Cwd) || filter.dir.is_some();
@@ -116,12 +113,14 @@ pub fn build_project_records(
 
             let agent = config::find_agent_for_path(path);
             let plugin = agent.map_or_else(agents::unknown_plugin, |a| a.plugin);
-            let fields =
-                resolver::resolve_fields(path, plugin, *mtime, &home, &resolve_fields, &lp_opts);
-
-            if !FieldFilter::matches_all(&field_filters, &fields) {
+            let id = agent.map_or(plugin.id(), |a| a.id.as_str());
+            if filter.agent.as_ref().is_some_and(|f| f != id) {
                 return None;
             }
+            let prepared = plugin.prepare_session(path).ok()?;
+            let plugin = prepared.as_deref().unwrap_or(plugin);
+            let fields =
+                resolver::resolve_fields(path, plugin, *mtime, &home, &resolve_fields, &lp_opts);
 
             if let Some(ref cwd_val) = cwd_filter {
                 let session_cwd = fields.get(&Field::Cwd).map_or("", |v| v.as_str());
@@ -136,7 +135,7 @@ pub fn build_project_records(
             }
 
             Some(ResolvedEntry {
-                agent_id: agent.map_or_else(|| plugin.id().to_string(), |a| a.id.clone()),
+                agent_id: id.to_string(),
                 project,
                 mtime: *mtime,
                 fields,

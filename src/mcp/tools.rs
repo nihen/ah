@@ -608,6 +608,8 @@ fn tool_show(p: &Params<'_>) -> Result<ToolOutput, String> {
     collector::init_include_subagents(true);
     let path = subcmd::resolve_session_ref_of(&session, &home, agent.as_deref())?;
     let plugin = agents::find_plugin_for_path(&path);
+    let prepared = plugin.prepare_session(&path)?;
+    let plugin = prepared.as_deref().unwrap_or(plugin);
     let mtime = plugin
         .session_mtime(&path)
         .ok_or_else(|| format!("Failed to read session metadata: {}", path.display()))?;

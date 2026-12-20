@@ -89,6 +89,8 @@ pub fn build_agent_stats(
                 return None;
             }
 
+            let prepared = plugin.prepare_session(path).ok()?;
+            let plugin = prepared.as_deref().unwrap_or(plugin);
             let mut fields = resolver::resolve_fields(
                 path,
                 plugin,
