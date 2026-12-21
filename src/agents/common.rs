@@ -783,10 +783,23 @@ pub fn sqlite_wal_holders() -> std::collections::HashMap<(u64, u64, u64), Vec<u3
         .unwrap_or_default()
 }
 
-fn proc_locks() -> Option<String> {
+/// The kernel lock table. The plugins ask for it at the same time, and the
+/// kernel serves one reader at a time, so on a host with many locks (a
+/// database server holds thousands) every further read adds its full cost.
+/// Callers whose lookups overlap share one read; a later lookup reads again,
+/// so a long-running process never sees an old table.
+fn proc_locks() -> Option<std::sync::Arc<String>> {
     #[cfg(target_os = "linux")]
     {
-        fs::read_to_string("/proc/locks").ok()
+        use std::sync::{Arc, Mutex, PoisonError, Weak};
+        static SHARED: Mutex<Weak<String>> = Mutex::new(Weak::new());
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(table) = shared.upgrade() {
+            return Some(table);
+        }
+        let table = Arc::new(fs::read_to_string("/proc/locks").ok()?);
+        *shared = Arc::downgrade(&table);
+        Some(table)
     }
     #[cfg(not(target_os = "linux"))]
     {

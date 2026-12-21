@@ -472,14 +472,15 @@ impl AgentPlugin for AgyPlugin {
     }
 
     fn running_sessions(&self) -> Vec<(String, Option<u32>)> {
-        dirs::home_dir()
-            .map(|home| {
-                running_in(
-                    &home.join(".gemini/antigravity-cli/presence"),
-                    &super::common::file_lock_holders(),
-                )
-            })
-            .unwrap_or_default()
+        let Some(presence) =
+            dirs::home_dir().map(|home| home.join(".gemini/antigravity-cli/presence"))
+        else {
+            return Vec::new();
+        };
+        if !presence.is_dir() {
+            return Vec::new();
+        }
+        running_in(&presence, &super::common::file_lock_holders())
     }
 }
 

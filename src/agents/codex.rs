@@ -752,14 +752,15 @@ impl AgentPlugin for CodexPlugin {
     }
 
     fn running_sessions(&self) -> Vec<(String, Option<u32>)> {
-        crate::config::resolve_agent_base("codex")
-            .map(|base| {
-                running_in(
-                    &base.join("thread-writer-locks"),
-                    &super::common::file_lock_holders(),
-                )
-            })
-            .unwrap_or_default()
+        let Some(locks) =
+            crate::config::resolve_agent_base("codex").map(|base| base.join("thread-writer-locks"))
+        else {
+            return Vec::new();
+        };
+        if !locks.is_dir() {
+            return Vec::new();
+        }
+        running_in(&locks, &super::common::file_lock_holders())
     }
 }
 
