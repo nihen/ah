@@ -167,7 +167,7 @@ fn strip_jsonc(src: &str) -> String {
 /// It follows the tables the database keeps its sessions in (`Schema`):
 /// `{"id":"msg_…","info":<message.data>,"parts":[<part.data>,…]}` for
 /// opencode 1.x, `{"id":"msg_…","type":"user","data":<session_message.data>}`
-/// for opencode 2.
+/// for opencode 2, with `"parts":[<session_part.data>,…]` when it has any.
 pub struct OpencodePlugin;
 
 /// The tables a database keeps its sessions in.
@@ -175,9 +175,10 @@ pub struct OpencodePlugin;
 enum Schema {
     /// opencode 1.x: `session`, `message` and `part`.
     V1,
-    /// opencode 2: `session_v2` and `session_message`. Upgrading copies
-    /// every 1.x session and its messages here, and opencode writes nowhere
-    /// else afterwards, so the 1.x tables are not read.
+    /// opencode 2: `session_v2` and `session_message`, and `session_part`
+    /// once it is in use (see `has_session_parts`). Upgrading copies every
+    /// 1.x session and its messages here, and opencode writes nowhere else
+    /// afterwards, so the 1.x tables are not read.
     V2,
 }
 
@@ -199,6 +200,24 @@ impl Schema {
         }
     }
 }
+
+/// Whether an opencode 2 database has the `session_part` table. Newer
+/// versions leave `content` of an `assistant` row empty and keep its items
+/// there, one per row in `ordinal` order, in the same JSON form.
+fn has_session_parts(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+           WHERE type = 'table' AND name = 'session_part')",
+    )?
+    .query_row([], |row| row.get(0))
+}
+
+/// SQL condition: the row `m` of `session_message` has no items of its own
+/// in `content`, so that those in `session_part` stand for it. A row with
+/// both is read from `content` only, never twice.
+const NO_INLINE_CONTENT: &str = "CASE WHEN json_valid(m.data) THEN \
+     CASE WHEN json_type(m.data, '$.content') = 'array' \
+          THEN json_array_length(m.data, '$.content') ELSE 0 END ELSE 0 END = 0";
 
 /// Session metadata from the session table.
 #[derive(Clone)]
@@ -421,12 +440,40 @@ fn session_row(path: &Path) -> Option<SessionRow> {
     row
 }
 
+/// Rows of `sql` (message id, value) for a session, grouped by message.
+fn parts_by_message(
+    conn: &Connection,
+    sql: &str,
+    id: &str,
+) -> rusqlite::Result<HashMap<String, Vec<Vec<u8>>>> {
+    let mut parts: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        parts
+            .entry(row.get(0)?)
+            .or_default()
+            .push(column_bytes(row, 1)?);
+    }
+    Ok(parts)
+}
+
 /// Build the JSONL form of a session (see `OpencodePlugin`). Both queries
 /// run in one read transaction so they see the same snapshot.
 fn export_session(db: &Path, id: &str) -> Result<Vec<u8>, String> {
     with_connection(db, |conn| {
         let tx = conn.unchecked_transaction()?;
         if Schema::of(&tx)? == Schema::V2 {
+            let parts = if has_session_parts(&tx)? {
+                parts_by_message(
+                    &tx,
+                    "SELECT message_id, data FROM session_part \
+                     WHERE session_id = ?1 ORDER BY message_id, ordinal",
+                    id,
+                )?
+            } else {
+                HashMap::new()
+            };
             let mut out = Vec::new();
             {
                 let mut stmt = tx.prepare_cached(
@@ -442,25 +489,22 @@ fn export_session(db: &Path, id: &str) -> Result<Vec<u8>, String> {
                     }
                     out.extend_from_slice(b",\"data\":");
                     out.extend_from_slice(&column_bytes(row, 2)?);
+                    if let Some(parts) = parts.get(&row.get::<_, String>(0)?) {
+                        out.extend_from_slice(b",\"parts\":[");
+                        out.extend_from_slice(&parts.join(&b','));
+                        out.push(b']');
+                    }
                     out.extend_from_slice(b"}\n");
                 }
             }
             tx.finish()?;
             return Ok(out);
         }
-        let mut parts: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
-        {
-            let mut stmt = tx.prepare_cached(
-                "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY message_id, id",
-            )?;
-            let mut rows = stmt.query([id])?;
-            while let Some(row) = rows.next()? {
-                parts
-                    .entry(row.get(0)?)
-                    .or_default()
-                    .push(column_bytes(row, 1)?);
-            }
-        }
+        let parts = parts_by_message(
+            &tx,
+            "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY message_id, id",
+            id,
+        )?;
 
         let mut out = Vec::new();
         {
@@ -495,17 +539,26 @@ fn export_session(db: &Path, id: &str) -> Result<Vec<u8>, String> {
 /// Byte length of `export_session` output, computed in SQL. Each 1.x line
 /// adds 29 bytes of framing (`{"id":""`, `,"info":`, `,"parts":[`, `]}\n`)
 /// plus one comma between parts; each opencode 2 line adds 28 (`{"id":""`,
-/// `,"type":""`, `,"data":`, `}\n`). Message ids and types are ASCII, so
-/// need no escaping.
+/// `,"type":""`, `,"data":`, `}\n`), and 11 (`,"parts":[`, `]`) plus the
+/// commas when it has parts. Message ids and types are ASCII, so need no
+/// escaping.
 fn export_size(db: &Path, id: &str) -> Result<u64, String> {
     with_connection(db, |conn| {
         if Schema::of(conn)? == Schema::V2 {
+            let parts = if has_session_parts(conn)? {
+                "(SELECT coalesce(sum(length(CAST(p.data AS BLOB)) + 1), 0) \
+                     + 10 * count(DISTINCT p.message_id) \
+                    FROM session_part p JOIN session_message m ON m.id = p.message_id \
+                    WHERE p.session_id = ?1 AND m.session_id = ?1)"
+            } else {
+                "0"
+            };
             return conn
-                .prepare_cached(
+                .prepare_cached(&format!(
                     "SELECT coalesce(sum(28 + length(CAST(id AS BLOB)) \
-                       + length(CAST(type AS BLOB)) + length(CAST(data AS BLOB))), 0) \
-                     FROM session_message WHERE session_id = ?1",
-                )?
+                       + length(CAST(type AS BLOB)) + length(CAST(data AS BLOB))), 0) + {parts} \
+                     FROM session_message WHERE session_id = ?1"
+                ))?
                 .query_row([id], |row| row.get::<_, i64>(0))
                 .map(|size| size.max(0) as u64);
         }
@@ -578,8 +631,8 @@ fn text_messages(db: &Path, id: &str) -> Result<Vec<Message>, String> {
 }
 
 /// Messages of an opencode 2 session: the `text` of a `user` row and the
-/// text items of an `assistant` row's `content`, picked in SQL so that tool
-/// output, which is inline in the same JSON, is not copied out. Rows of any
+/// text items of an `assistant` row, from its `content` or else from
+/// `session_part`, picked in SQL so that tool output is not copied out. Rows of any
 /// other type (`system`, `synthetic`, `compaction`, `idle`, …) are not part
 /// of the conversation.
 ///
@@ -587,6 +640,23 @@ fn text_messages(db: &Path, id: &str) -> Result<Vec<Message>, String> {
 /// `json_extract` returns objects and arrays as text too, so every value is
 /// checked first, inside `CASE` (which evaluates only the branch it takes).
 fn text_messages_v2(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Message>> {
+    let parts = if has_session_parts(conn)? {
+        parts_by_message(
+            conn,
+            &format!(
+                "SELECT p.message_id, json_extract(p.data, '$.text') \
+                 FROM session_part p JOIN session_message m ON m.id = p.message_id \
+                 WHERE p.session_id = ?1 AND p.type = 'text' AND m.type = 'assistant' \
+                   AND CASE WHEN json_valid(p.data) THEN \
+                         json_type(p.data, '$.text') END = 'text' \
+                   AND {NO_INLINE_CONTENT} \
+                 ORDER BY p.message_id, p.ordinal"
+            ),
+            id,
+        )?
+    } else {
+        HashMap::new()
+    };
     let mut stmt = conn.prepare_cached(
         "SELECT m.id, m.type, json_extract(m.data, '$.time.created'), \
                 CASE WHEN m.type = 'user' THEN \
@@ -608,20 +678,27 @@ fn text_messages_v2(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Message
     // One row per text; the texts of a message are joined like 1.x parts.
     let mut messages: Vec<(String, Message)> = Vec::new();
     while let Some(row) = rows.next()? {
-        let ValueRef::Text(text) = row.get_ref(3)? else {
-            continue;
+        let message_id: String = row.get(0)?;
+        let text = match row.get_ref(3)? {
+            ValueRef::Text(text) => String::from_utf8_lossy(text).trim().to_string(),
+            // A message with parts has no items in `content`, hence one row.
+            _ => parts.get(&message_id).map_or_else(String::new, |texts| {
+                texts
+                    .iter()
+                    .map(|text| String::from_utf8_lossy(text).trim().to_string())
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            }),
         };
-        let text = String::from_utf8_lossy(text);
-        let text = text.trim();
         if text.is_empty() {
             continue;
         }
-        let message_id: String = row.get(0)?;
         if let Some((last_id, last)) = messages.last_mut()
             && *last_id == message_id
         {
             last.text.push_str("\n\n");
-            last.text.push_str(text);
+            last.text.push_str(&text);
             continue;
         }
         let time = match row.get_ref(2)? {
@@ -630,8 +707,8 @@ fn text_messages_v2(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Message
             _ => None,
         };
         let message = match row.get_ref(1)? {
-            ValueRef::Text(b"user") => Message::user(text.to_string()),
-            _ => Message::assistant(text.to_string()),
+            ValueRef::Text(b"user") => Message::user(text),
+            _ => Message::assistant(text),
         };
         messages.push((message_id, message.at(time.as_ref())));
     }
@@ -643,9 +720,8 @@ fn text_messages_v2(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Message
 /// before any text, reasoning or tool part are not answers.
 fn session_models(db: &Path, id: &str) -> Result<Option<super::common::ModelList>, String> {
     with_connection(db, |conn| {
-        let mut stmt = conn.prepare_cached(match Schema::of(conn)? {
-            Schema::V1 => {
-                "SELECT json_extract(data, '$.modelID') FROM message \
+        let sql = match Schema::of(conn)? {
+            Schema::V1 => "SELECT json_extract(data, '$.modelID') FROM message \
                  WHERE session_id = ?1 AND json_valid(data) \
                    AND json_extract(data, '$.role') = 'assistant' \
                    AND json_type(data, '$.modelID') = 'text' \
@@ -656,14 +732,29 @@ fn session_models(db: &Path, id: &str) -> Result<Option<super::common::ModelList
                        OR (json_extract(part.data, '$.type') IN ('text', 'reasoning') \
                          AND trim(coalesce(json_extract(part.data, '$.text'), '')) != ''))) \
                  ORDER BY time_created, id"
-            }
+                .to_string(),
             Schema::V2 => {
                 // Guarded like `text_messages_v2`.
-                "SELECT json_extract(m.data, '$.model.id') FROM session_message m \
+                let in_parts = if has_session_parts(conn)? {
+                    format!(
+                        "{NO_INLINE_CONTENT} AND EXISTS (SELECT 1 FROM session_part p \
+                           WHERE p.session_id = ?1 AND p.message_id = m.id \
+                             AND (p.type = 'tool' \
+                               OR (p.type IN ('text', 'reasoning') \
+                                 AND CASE WHEN json_valid(p.data) THEN \
+                                   CASE WHEN json_type(p.data, '$.text') = 'text' \
+                                        THEN trim(json_extract(p.data, '$.text')) END \
+                                   END != '')))"
+                    )
+                } else {
+                    "0".to_string()
+                };
+                format!(
+                    "SELECT json_extract(m.data, '$.model.id') FROM session_message m \
                  WHERE m.session_id = ?1 AND m.type = 'assistant' \
                    AND CASE WHEN json_valid(m.data) THEN \
                          json_type(m.data, '$.model.id') END = 'text' \
-                   AND EXISTS (SELECT 1 FROM json_each( \
+                   AND (({in_parts}) OR EXISTS (SELECT 1 FROM json_each( \
                        CASE WHEN json_valid(m.data) THEN \
                          CASE WHEN json_type(m.data, '$.content') = 'array' \
                               THEN m.data END END, '$.content') c \
@@ -673,10 +764,12 @@ fn session_models(db: &Path, id: &str) -> Result<Option<super::common::ModelList
                          WHEN 'text' THEN json_type(c.value, '$.text') = 'text' \
                          WHEN 'reasoning' THEN json_type(c.value, '$.text') = 'text' END \
                        AND (json_extract(c.value, '$.type') = 'tool' \
-                         OR trim(json_extract(c.value, '$.text')) != '') END) \
+                         OR trim(json_extract(c.value, '$.text')) != '') END)) \
                  ORDER BY m.seq, m.id"
+                )
             }
-        })?;
+        };
+        let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query([id])?;
         let mut models = super::common::ModelList::default();
         while let Some(row) = rows.next()? {
@@ -1135,10 +1228,12 @@ fn client_session(args: &[String]) -> Option<&str> {
 /// Search texts of an opencode 2 export line. Only `user` and `assistant`
 /// rows are conversation; reasoning is not searched, as in 1.x. A tool's
 /// output is the text items of `state.content` (the others are files, e.g.
-/// an image as a data URI) and the `message` of `state.error`.
+/// an image as a data URI) and the `message` of `state.error`. `parts` are
+/// the items of a row whose `content` is empty.
 fn visit_search_record_v2(
     kind: Option<&str>,
     data: &serde_json::Value,
+    parts: Option<&serde_json::Value>,
     visit: &mut TypedVisitor<'_>,
 ) -> bool {
     match kind {
@@ -1147,7 +1242,11 @@ fn visit_search_record_v2(
             .and_then(|v| v.as_str())
             .is_none_or(|text| visit(K::User, text)),
         Some("assistant") => {
-            let items = data.get("content").and_then(|v| v.as_array());
+            let items = data
+                .get("content")
+                .and_then(|v| v.as_array())
+                .filter(|items| !items.is_empty())
+                .or_else(|| parts?.as_array());
             items.into_iter().flatten().all(|item| {
                 match item.get("type").and_then(|v| v.as_str()) {
                     Some("text") => item
@@ -1186,7 +1285,8 @@ fn visit_search_record_v2(
 
 fn visit_search_record(line: &serde_json::Value, visit: &mut TypedVisitor<'_>) -> bool {
     if let Some(data) = line.get("data") {
-        return visit_search_record_v2(line.get("type").and_then(|v| v.as_str()), data, visit);
+        let kind = line.get("type").and_then(|v| v.as_str());
+        return visit_search_record_v2(kind, data, line.get("parts"), visit);
     }
     if line.pointer("/info/summary").and_then(|v| v.as_bool()) == Some(true) {
         return true;
@@ -1865,6 +1965,114 @@ mod tests {
             Some("model-a,model-b")
         );
         assert!(PLUGIN.resolve_models(&db.join("ses_aaa")).is_none());
+    }
+
+    /// `create_db_v2` plus a session whose answers are in `session_part`,
+    /// as opencode 2.4.5 writes them.
+    fn create_db_v2_parts(dir: &Path) -> PathBuf {
+        let db = create_db_v2(dir);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            INSERT INTO session_v2 VALUES
+                ('ses_new', 'p', NULL, 'n', '/data/home/me/new', 'New', '2.4.5', NULL,
+                 1700000500000, 1700000600000);
+            INSERT INTO session_message VALUES
+                ('new_a', 'ses_new', 'user', 1, 1, 1, '{"text":"ask","files":[]}'),
+                ('new_b', 'ses_new', 'assistant', 2, 1, 1,
+                 '{"time":{"created":1700000501000},"model":{"id":"model-tool"},"content":[]}'),
+                ('new_c', 'ses_new', 'assistant', 3, 1, 1,
+                 '{"time":{"created":1700000502000},"model":{"id":"model-text"},"content":[]}'),
+                ('new_d', 'ses_new', 'assistant', 4, 1, 1,
+                 '{"model":{"id":"model-inline"},"content":[{"type":"text","text":"inline"}]}'),
+                ('new_e', 'ses_new', 'assistant', 5, 1, 1,
+                 '{"model":{"id":"model-blank"},"content":[]}'),
+                ('new_f', 'ses_new', 'assistant', 6, 1, 1,
+                 '{"model":{"id":"model-failed"},"content":[],"error":{"type":"provider.auth"}}');
+            INSERT INTO session_part VALUES
+                ('new_b', 'ses_new', 0, 'reasoning', NULL, 1, 1, '{"type":"reasoning","text":"thinking"}'),
+                ('new_b', 'ses_new', 1, 'tool', 'c1', 1, 1,
+                 '{"type":"tool","id":"c1","name":"shell","state":{"status":"completed","input":{"command":"ls part-input"},"content":[{"type":"text","text":"part-output"}]}}'),
+                ('new_c', 'ses_new', 1, 'text', NULL, 1, 1, '{"type":"text","text":"part two"}'),
+                ('new_c', 'ses_new', 0, 'text', NULL, 1, 1, '{"type":"text","text":" part one "}'),
+                ('new_c', 'ses_new', 2, 'text', NULL, 1, 1, '{"type":"text","text":{"not":"a string"}}'),
+                ('new_d', 'ses_new', 0, 'text', NULL, 1, 1, '{"type":"text","text":"not read twice"}'),
+                ('new_e', 'ses_new', 0, 'reasoning', NULL, 1, 1, '{"type":"reasoning","text":" "}');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+        db
+    }
+
+    #[test]
+    fn v2_reads_answers_from_session_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = create_db_v2_parts(tmp.path()).join("ses_new");
+        assert_eq!(
+            collect_messages(&path),
+            vec![
+                Message::user("ask".to_string()),
+                Message::assistant("part one\n\npart two".to_string())
+                    .at(Some(&1700000502000i64.into())),
+                Message::assistant("inline".to_string()),
+            ]
+        );
+        assert_eq!(
+            PLUGIN.resolve_models(&path).map(|m| m.joined()).as_deref(),
+            Some("model-tool,model-text,model-inline")
+        );
+        let mut texts = Vec::new();
+        PLUGIN.iter_search_texts(&path, &mut |text| {
+            texts.push(text.to_string());
+            true
+        });
+        assert_eq!(
+            texts,
+            vec![
+                "ask",
+                "shell",
+                "ls part-input",
+                "part-output",
+                " part one ",
+                "part two",
+                "inline",
+            ]
+        );
+    }
+
+    #[test]
+    fn v2_session_bytes_hold_parts_and_match_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = create_db_v2_parts(tmp.path()).join("ses_new");
+        let bytes = PLUGIN.session_bytes(&path).unwrap();
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].get("parts").is_none());
+        assert_eq!(lines[1]["parts"][1]["name"], "shell");
+        assert_eq!(lines[2]["parts"][0]["text"], " part one ");
+        assert_eq!(PLUGIN.session_size(&path), Some(bytes.len() as u64));
+    }
+
+    #[test]
+    fn v2_without_session_part_reads_inline_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = create_db_v2(tmp.path());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("DROP TABLE session_part;").unwrap();
+        drop(conn);
+        let path = db.join("ses_two");
+        assert_eq!(collect_messages(&path).len(), 4);
+        assert_eq!(
+            PLUGIN.resolve_models(&path).map(|m| m.joined()).as_deref(),
+            Some("model-a,model-b")
+        );
+        let bytes = PLUGIN.session_bytes(&path).unwrap();
+        assert_eq!(PLUGIN.session_size(&path), Some(bytes.len() as u64));
     }
 
     #[test]
