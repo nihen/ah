@@ -128,7 +128,7 @@ pub fn for_each_jsonl_value(path: &Path, visit: impl FnMut(&serde_json::Value) -
 /// Distinct model names in first-use order plus the model that answered
 /// last, for `AgentPlugin::resolve_models`. `auto` is a selection, not a
 /// model, and is skipped.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ModelList {
     all: Vec<String>,
     last: Option<String>,
