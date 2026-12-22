@@ -313,6 +313,9 @@ impl AgentPlugin for CursorPlugin {
         if let Ok(mut c) = CHAT_META_CACHE.lock() {
             c.clear();
         }
+        if let Ok(mut c) = CHAT_MODELS_CACHE.lock() {
+            c.clear();
+        }
     }
 
     fn id(&self) -> &'static str {
@@ -460,14 +463,18 @@ impl AgentPlugin for CursorPlugin {
     }
 
     fn resolve_title(&self, path: &Path, home: &Path) -> Option<String> {
-        chat_meta_for(path, home)?.title
+        let (db, stamp) = chat_store_for(path, home)?;
+        chat_meta(&db, stamp).title
     }
 
     fn resolve_models(&self, path: &Path) -> Option<super::common::ModelList> {
-        let model = chat_meta_for(path, Path::new(""))?.model?;
-        let mut list = super::common::ModelList::default();
-        list.push(&model);
-        Some(list)
+        let (db, stamp) = chat_store_for(path, Path::new(""))?;
+        let answered = cached(&CHAT_MODELS_CACHE, &db, stamp, || read_answer_models(&db));
+        answered.or_else(|| {
+            let mut list = super::common::ModelList::default();
+            list.push(&chat_meta(&db, stamp).model?);
+            list.non_empty()
+        })
     }
 
     // Subagent transcripts are not resumable chats of their own.
@@ -508,15 +515,19 @@ struct CachedStoreIndex {
     by_id: Arc<HashMap<String, PathBuf>>,
 }
 
-struct CachedChatMeta {
-    stamp: [FileStamp; 2],
-    meta: ChatMeta,
-}
+/// Stamps of a chat's `store.db` and its `-wal`.
+type StoreStamp = [FileStamp; 2];
+
+/// Values read from chat stores, by `store.db` path.
+type StoreCache<T> = LazyLock<Mutex<HashMap<PathBuf, (StoreStamp, T)>>>;
 
 static CHAT_STORE_INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedStoreIndex>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static CHAT_META_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedChatMeta>>> =
+static CHAT_META_CACHE: StoreCache<ChatMeta> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Kept apart from the metadata: finding the models visits every blob.
+static CHAT_MODELS_CACHE: StoreCache<Option<super::common::ModelList>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Walk up from `<base>/projects/<encoded>/agent-transcripts/...` to `<base>`.
@@ -672,7 +683,7 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn read_chat_meta(db: &Path) -> ChatMeta {
+fn open_chat_store(db: &Path) -> Option<Connection> {
     let real = fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let wal = format!("{}-wal", real.display());
@@ -684,10 +695,75 @@ fn read_chat_meta(db: &Path) -> ChatMeta {
             flags | OpenFlags::SQLITE_OPEN_URI,
         )
     };
-    let Ok(conn) = conn else {
+    let conn = conn.ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(2));
+    Some(conn)
+}
+
+/// Start of an `assistant` message in a chat store's `blobs`.
+const ASSISTANT_BLOB: &[u8] = br#"{"role":"assistant""#;
+
+/// Models of a chat's answers, from the messages in `blobs`: each part of an
+/// `assistant` message names the model that wrote it. A blob is named after
+/// its content and written once, so `rowid` follows the conversation.
+fn read_answer_models(db: &Path) -> Option<super::common::ModelList> {
+    let conn = open_chat_store(db)?;
+    let mut models = super::common::ModelList::default();
+    // A store without `blobs`, or one that cannot be read, names no model.
+    let _ = visit_assistant_blobs(&conn, |data| {
+        let Ok(message) = serde_json::from_slice::<serde_json::Value>(data) else {
+            return;
+        };
+        let parts = message.get("content").and_then(|v| v.as_array());
+        parts
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part.pointer("/providerOptions/cursor/modelName")?.as_str())
+            .filter(|model| *model != "default")
+            .for_each(|model| models.push(model));
+    });
+    models.non_empty()
+}
+
+/// Visit the `assistant` messages of a chat store in order. Nearly all of a
+/// store, which can exceed 1 GB, is other blobs; reading only the start of
+/// those leaves the rest of them on disk, which a query on `data` would not.
+fn visit_assistant_blobs(conn: &Connection, mut visit: impl FnMut(&[u8])) -> rusqlite::Result<()> {
+    // One snapshot for the list and the blobs.
+    let tx = conn.unchecked_transaction()?;
+    let rowids = tx
+        .prepare("SELECT rowid FROM blobs WHERE typeof(data) = 'blob' ORDER BY rowid")?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let Some(first) = rowids.first() else {
+        return Ok(());
+    };
+    let mut blob = tx.blob_open("main", "blobs", "data", *first, true)?;
+    let mut data = Vec::new();
+    for rowid in rowids {
+        if crate::cancel::checkpoint() {
+            break;
+        }
+        blob.reopen(rowid)?;
+        let mut start = [0; ASSISTANT_BLOB.len()];
+        if blob.len() < start.len() {
+            continue;
+        }
+        blob.read_at_exact(&mut start, 0)?;
+        if start != ASSISTANT_BLOB {
+            continue;
+        }
+        data.resize(blob.len(), 0);
+        blob.read_at_exact(&mut data, 0)?;
+        visit(&data);
+    }
+    Ok(())
+}
+
+fn read_chat_meta(db: &Path) -> ChatMeta {
+    let Some(conn) = open_chat_store(db) else {
         return ChatMeta::default();
     };
-    let _ = conn.busy_timeout(Duration::from_secs(2));
     let raw: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = '0'", [], |row| {
             row.get(0)
@@ -715,9 +791,10 @@ fn read_chat_meta(db: &Path) -> ChatMeta {
     ChatMeta { title, model }
 }
 
-fn chat_meta_for(path: &Path, _home: &Path) -> Option<ChatMeta> {
+/// The `store.db` of a transcript's chat, if there is one.
+fn chat_store_for(path: &Path, home: &Path) -> Option<(PathBuf, StoreStamp)> {
     let base = cursor_data_base(path)?;
-    let id = PLUGIN.session_id(path, _home)?;
+    let id = PLUGIN.session_id(path, home)?;
     let db = chat_store_path(&base, &id)?;
     if !db.is_file() {
         return None;
@@ -725,25 +802,33 @@ fn chat_meta_for(path: &Path, _home: &Path) -> Option<ChatMeta> {
     let real = fs::canonicalize(&db).unwrap_or_else(|_| db.clone());
     let wal = PathBuf::from(format!("{}-wal", real.display()));
     let stamp = [file_stamp(&real), file_stamp(&wal)];
-    if let Ok(cache) = CHAT_META_CACHE.lock()
-        && let Some(entry) = cache.get(&db)
-        && entry.stamp == stamp
+    Some((db, stamp))
+}
+
+/// The value `cache` holds for `db`, read again when the store has changed.
+fn cached<T: Clone>(
+    cache: &StoreCache<T>,
+    db: &Path,
+    stamp: StoreStamp,
+    read: impl FnOnce() -> T,
+) -> T {
+    if let Ok(cache) = cache.lock()
+        && let Some((known, value)) = cache.get(db)
+        && *known == stamp
     {
-        return Some(entry.meta.clone());
+        return value.clone();
     }
     // Read SQLite outside the global mutex so parallel resolvers for different
     // chats do not block each other on a single busy database.
-    let meta = read_chat_meta(&db);
-    if let Ok(mut cache) = CHAT_META_CACHE.lock() {
-        cache.insert(
-            db,
-            CachedChatMeta {
-                stamp,
-                meta: meta.clone(),
-            },
-        );
+    let value = read();
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(db.to_path_buf(), (stamp, value.clone()));
     }
-    Some(meta)
+    value
+}
+
+fn chat_meta(db: &Path, stamp: StoreStamp) -> ChatMeta {
+    cached(&CHAT_META_CACHE, db, stamp, || read_chat_meta(db))
 }
 
 fn visit_search_record(val: &serde_json::Value, visit: &mut TypedVisitor<'_>) -> bool {
@@ -1161,6 +1246,45 @@ mod tests {
             PLUGIN.resolve_models(&t1).map(|m| m.joined()).as_deref(),
             Some("claude-4.6-opus")
         );
+        drop(conn);
+
+        // The answers name their models; `lastUsedModel` is only a fallback.
+        // Text that merely looks like a model name is not one.
+        let conn = Connection::open(&db1).unwrap();
+        conn.execute_batch("CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);")
+            .unwrap();
+        for (id, data) in [
+            (
+                "d",
+                r#"{"role":"user","content":[{"type":"text","text":"hi","providerOptions":{"cursor":{"modelName":"not-an-answer"}}}]}"#,
+            ),
+            (
+                "c",
+                r#"{"role":"assistant","content":[{"type":"reasoning","text":"x","providerOptions":{"cursor":{"modelName":"model-b"}}},{"type":"tool-call","args":{"modelName":"not-this"}}]}"#,
+            ),
+            ("b", r#"{"role":"assistant","content":"plain text"}"#),
+            (
+                "a",
+                r#"{"role":"assistant","content":[{"type":"text","text":"x","providerOptions":{"cursor":{"modelName":"model-a"}}}]}"#,
+            ),
+            (
+                "9",
+                r#"{"role":"assistant","content":[{"type":"text","text":"x","providerOptions":{"cursor":{"modelName":"default"}}}]}"#,
+            ),
+            ("8", r#"{"role":"assistant" not json"#),
+            ("7", "\n binary"),
+        ] {
+            conn.execute(
+                "INSERT INTO blobs VALUES (?1, ?2)",
+                rusqlite::params![id, data.as_bytes()],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO blobs VALUES ('6', NULL)", [])
+            .unwrap();
+        let models = PLUGIN.resolve_models(&t1).unwrap();
+        assert_eq!(models.joined(), "model-b,model-a");
+        assert_eq!(models.last(), "model-a");
         drop(conn);
     }
 }
