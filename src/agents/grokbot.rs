@@ -113,6 +113,10 @@ impl AgentPlugin for GrokBotPlugin {
         "always \"grokbot\" (a chat has no working directory)"
     }
 
+    fn has_cwd(&self) -> bool {
+        false
+    }
+
     fn glob_patterns(&self) -> &'static [&'static str] {
         &["sand-data/search-index.db"]
     }

@@ -596,6 +596,25 @@ fn global_flags_are_defaults_that_tool_arguments_override() {
     assert_eq!(structured(&out, 3)["scope"]["all"], json!(false));
     assert_eq!(structured(&out, 3)["total"], json!(0));
 
+    // An agent whose sessions have no working directory is not limited to
+    // the default one.
+    let out = home.batch(
+        &[],
+        &[
+            init(),
+            call(1, "log", json!({"agent": "muse"})),
+            call(2, "log", json!({"agent": "muse", "dir": SESSION_CWD})),
+        ],
+    );
+    assert_eq!(
+        structured(&out, 1)["scope"],
+        json!({"dir": null, "all": true})
+    );
+    assert_eq!(
+        structured(&out, 2)["scope"],
+        json!({"dir": SESSION_CWD, "all": false})
+    );
+
     let out = home.batch(
         &["--agent", "codex"],
         &[init(), call(1, "log", json!({"all": true}))],

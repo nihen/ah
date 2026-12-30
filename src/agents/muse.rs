@@ -214,6 +214,10 @@ impl AgentPlugin for MusePlugin {
         "always \"muse\" (a session has no working directory)"
     }
 
+    fn has_cwd(&self) -> bool {
+        false
+    }
+
     fn glob_patterns(&self) -> &'static [&'static str] {
         &["agents/agent-*/sessions/*.jsonl"]
     }
