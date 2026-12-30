@@ -465,6 +465,25 @@ fn time_archived_expr(conn: &Connection, table: &str) -> rusqlite::Result<&'stat
     })
 }
 
+/// A text column of the session table, or `''` when it is too large to list:
+/// reading it would end the query, and with it the listing of the sessions
+/// after it.
+fn listed(column: &str) -> String {
+    format!(
+        "CASE WHEN octet_length({column}) > {MAX_LISTED_BYTES} THEN '' ELSE {column} END AS {column}"
+    )
+}
+
+/// The columns `row_to_session` reads.
+fn session_columns(archived_col: &str) -> String {
+    format!(
+        "{}, {}, {}, time_created, time_updated, {archived_col}",
+        listed("parent_id"),
+        listed("directory"),
+        listed("title")
+    )
+}
+
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     let time_archived: Option<i64> = row.get("time_archived")?;
     Ok(SessionRow {
@@ -491,8 +510,8 @@ fn session_row(path: &Path) -> Option<SessionRow> {
         let table = Schema::of(conn)?.session_table();
         let archived_col = time_archived_expr(conn, table)?;
         conn.prepare_cached(&format!(
-            "SELECT parent_id, directory, title, time_created, time_updated, {archived_col} \
-             FROM {table} WHERE id = ?1"
+            "SELECT {} FROM {table} WHERE id = ?1",
+            session_columns(archived_col)
         ))?
         .query_row([id], row_to_session)
         .optional()
@@ -1043,20 +1062,10 @@ impl AgentPlugin for OpencodePlugin {
         let rows = with_connection(file, |conn| {
             let table = Schema::of(conn)?.session_table();
             let archived_col = time_archived_expr(conn, table)?;
-            // A value too large to read would end the query, and with it the
-            // listing of the sessions after it.
-            let listed = |column| {
-                format!(
-                    "CASE WHEN octet_length({column}) <= {MAX_LISTED_BYTES} THEN {column} END \
-                     AS {column}"
-                )
-            };
             let mut stmt = conn.prepare(&format!(
-                "SELECT {}, parent_id, {}, {}, time_created, time_updated, {archived_col} \
-                 FROM {table}",
+                "SELECT {}, {} FROM {table}",
                 listed("id"),
-                listed("directory"),
-                listed("title"),
+                session_columns(archived_col)
             ))?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>("id")?, row_to_session(row)?))
@@ -1085,6 +1094,9 @@ impl AgentPlugin for OpencodePlugin {
         let mut sessions = Vec::with_capacity(rows.len());
         let mut cache = SESSION_CACHE.lock().ok();
         for (id, row) in rows {
+            if id.is_empty() {
+                continue;
+            }
             let path = file.join(&id);
             sessions.push((path.clone(), millis_to_system_time(row.time_updated)));
             if let Some(cache) = cache.as_mut() {
@@ -2255,21 +2267,26 @@ mod tests {
     }
 
     #[test]
-    fn a_large_title_or_id_does_not_end_the_listing() {
+    fn a_large_column_does_not_end_the_listing() {
         let tmp = tempfile::tempdir().unwrap();
         let db = create_db_v2_parts(tmp.path());
         let before = PLUGIN.expand_sessions(&db).unwrap().len();
-        let conn = Connection::open(&db).unwrap();
-        let changed = conn
-            .execute(
-                "UPDATE session_v2 SET title = replace(hex(zeroblob(?1)), '0', 'x') \
-                 WHERE rowid = (SELECT min(rowid) FROM session_v2)",
-                [MAX_VALUE_BYTES / 2 + 1],
-            )
-            .unwrap();
-        assert_eq!(changed, 1);
-        drop(conn);
-        assert_eq!(PLUGIN.expand_sessions(&db).unwrap().len(), before);
+        for column in ["title", "directory", "parent_id", "id"] {
+            let conn = Connection::open(&db).unwrap();
+            let changed = conn
+                .execute(
+                    &format!(
+                        "UPDATE session_v2 SET {column} = replace(hex(zeroblob(?1)), '0', 'x') \
+                         WHERE rowid = (SELECT min(rowid) FROM session_v2)"
+                    ),
+                    [MAX_VALUE_BYTES / 2 + 1],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            drop(conn);
+            let left = before - usize::from(column == "id");
+            assert_eq!(PLUGIN.expand_sessions(&db).unwrap().len(), left, "{column}");
+        }
     }
 
     #[test]
