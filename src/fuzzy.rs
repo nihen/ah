@@ -45,11 +45,26 @@ fn print_session_fields(
     crate::show::emit_session_meta_tsv(&pb, &home, fields, query, search_mode)
 }
 
+/// A path as the hidden key of a row: `escape_tsv_lossless`, and a dot. The
+/// selector strips the whitespace around a field it expands, which the dot
+/// keeps at the end of the path.
+fn encode_key(path: &str) -> String {
+    output::escape_tsv_lossless(path) + "."
+}
+
+/// Shell source that sets `$p` to the path of the key `$1` after `label`.
+/// `printf '%b'` decodes the escapes (`\\` / `\t` / `\n` / `\r`); the dot also
+/// keeps `$(...)` from stripping newlines at the end of the path.
+fn decode_key_sh(label: &str) -> String {
+    format!("p=$(printf '%b' \"${{1#{label}}}\"); p=${{p%.}}; ")
+}
+
 /// The key of the line the selector printed: its first column without
-/// `label`, decoded from `escape_tsv_lossless`.
+/// `label`, decoded from `encode_key`.
 fn selected_key(selected: &str, label: &str) -> String {
     let first = selected.split('\t').next().unwrap_or("");
-    output::unescape_tsv(first.strip_prefix(label).unwrap_or(first))
+    let key = first.strip_prefix(label).unwrap_or(first);
+    output::unescape_tsv(key.strip_suffix('.').unwrap_or(key))
 }
 
 fn resolve_selector(ia: &InteractiveArgs) -> String {
@@ -67,12 +82,10 @@ fn use_preview(ia: &InteractiveArgs, selector: &str) -> bool {
 /// Wrap `body` in a `sh -c` command that first loads the selected row's key
 /// column (field 1) into `$p`; `body` then refers to the path as `"$p"`.
 ///
-/// The key is `<label><escape_tsv_lossless value>`, in which a path cannot
+/// The key is `<label><encode_key value>`, in which a path cannot
 /// end its row or column: session ids and directory names may hold any
 /// character, and the rest of such a row would be read as the key of another.
-/// `printf '%b'` decodes the escapes (`\\` / `\t` / `\n` / `\r`). The key is
-/// only ever data here; it must not be evaluated as shell source. The trailing
-/// `x` guards against `$(...)` stripping trailing newlines from the path.
+/// The key is only ever data here; it must not be evaluated as shell source.
 ///
 /// We deliberately use the quoted `{1}` placeholder rather than fzf's raw
 /// `{r1}`: raw placeholders only exist since fzf 0.61, and older fzf (e.g.
@@ -83,7 +96,7 @@ fn use_preview(ia: &InteractiveArgs, selector: &str) -> bool {
 /// (e.g. fish). The script is therefore passed as a single-quoted argument to
 /// `sh -c`, a form every common shell parses the same way, with `{1}` as `$1`.
 fn preview_sh(label: &str, body: &str) -> String {
-    let script = format!("p=$(printf '%bx' \"${{1#{label}}}\"); p=${{p%x}}; {body}");
+    let script = decode_key_sh(label) + body;
     format!("sh -c {} sh {{1}}", shell_quote(&script))
 }
 
@@ -111,7 +124,7 @@ fn fzf_version(selector: &str) -> Option<(u32, u32)> {
 }
 
 /// Build LTSV-format input for selector (legacy mode). The hidden keys
-/// (column 1) arrive encoded with `escape_tsv_lossless`, to be decoded after
+/// (column 1) arrive encoded with `encode_key`, to be decoded after
 /// the selection; visible display values are never decoded again, so they
 /// get the **simple** encoder so backslashes appear verbatim in the picker (a
 /// project field like `C:\Users\foo` shows without doubled backslashes).
@@ -224,7 +237,7 @@ pub fn run_log(args: &SearchArgs, ia: &InteractiveArgs, filter: &FilterArgs) -> 
         .collect();
     let keys: Vec<String> = sessions
         .iter()
-        .map(|s| output::escape_tsv_lossless(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
+        .map(|s| encode_key(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
         .collect();
     let rows: Vec<Vec<String>> = sessions
         .iter()
@@ -370,7 +383,7 @@ pub fn run_project(
 
     let keys: Vec<String> = records
         .iter()
-        .map(|r| output::escape_tsv_lossless(r.get(&ProjectField::Cwd).map_or("", |s| s.as_str())))
+        .map(|r| encode_key(r.get(&ProjectField::Cwd).map_or("", |s| s.as_str())))
         .collect();
     let rows: Vec<Vec<String>> = records
         .iter()
@@ -515,7 +528,7 @@ pub fn run_show(args: &ShowArgs, ia: &InteractiveArgs, filter: &FilterArgs) -> R
         .collect();
     let keys: Vec<String> = sessions
         .iter()
-        .map(|s| output::escape_tsv_lossless(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
+        .map(|s| encode_key(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
         .collect();
     let rows: Vec<Vec<String>> = sessions
         .iter()
@@ -660,7 +673,7 @@ pub fn run_resume(
         .collect();
     let keys: Vec<String> = sessions
         .iter()
-        .map(|s| output::escape_tsv_lossless(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
+        .map(|s| encode_key(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
         .collect();
     let rows: Vec<Vec<String>> = sessions
         .iter()
@@ -920,7 +933,7 @@ pub fn run_memory(
         .map(|r| {
             let p = r.get(&MemoryField::Path).map_or("", |s| s.as_str());
             // Expand ~ back to absolute path for preview/cat
-            output::escape_tsv_lossless(&match p.strip_prefix('~') {
+            encode_key(&match p.strip_prefix('~') {
                 Some(rest) => format!("{}{}", home_str, rest),
                 None => p.to_string(),
             })
@@ -1033,7 +1046,7 @@ pub fn run_search_hits(
         .map(|(i, h)| {
             format!(
                 "{}\t{}\t{}\t[{}] {}  {}  {}\n",
-                output::escape_tsv_lossless(&h.path),
+                encode_key(&h.path),
                 h.position,
                 i,
                 crate::search_hits::display_text(&h.agent),
@@ -1056,7 +1069,8 @@ pub fn run_search_hits(
             "--no-color"
         };
         let script = format!(
-            "p=$(printf '%bx' \"$1\"); p=${{p%x}}; {} show --no-pager {} --at=\"$2\" -C 2 -- \"$p\"",
+            "{}{} show --no-pager {} --at=\"$2\" -C 2 -- \"$p\"",
+            decode_key_sh(""),
             shell_quote(&exe.to_string_lossy()),
             color
         );
@@ -1189,6 +1203,8 @@ mod tests {
     /// `'` for fish; POSIX shells get `'` → `'\''`) and run the resulting
     /// preview command through `shell`, returning `$p`.
     fn eval_preview(shell: &str, label: &str, key: &str) -> String {
+        // The whitespace around a field is stripped before it is quoted.
+        let key = key.trim();
         let quoted = if shell == "fish" {
             format!("'{}'", key.replace('\\', "\\\\").replace('\'', "\\'"))
         } else {
@@ -1222,6 +1238,8 @@ mod tests {
             // Nothing of the key is evaluated, nor does it leave its column.
             "/tmp/x.db/a\n;exit 1;#\t';exit 1;'$(exit 1)\\t\\0101\\c\r",
             "path:cwd:",
+            "/tmp/ends in spaces \u{a0} ",
+            "/tmp/ends in dots..",
         ];
         // fish is the common non-POSIX $SHELL; exercise it too when installed.
         for shell in ["sh", "bash", "fish"] {
@@ -1236,7 +1254,7 @@ mod tests {
             }
             for path in paths {
                 for label in ["", "path:", "cwd:"] {
-                    let key = format!("{label}{}", output::escape_tsv_lossless(path));
+                    let key = format!("{label}{}", encode_key(path));
                     assert!(!key.contains(['\n', '\t']), "{key:?}");
                     assert_eq!(eval_preview(shell, label, &key), path, "{shell}");
                     assert_eq!(selected_key(&format!("{key}\tshown"), label), path);

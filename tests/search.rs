@@ -843,7 +843,7 @@ fn interactive_search_selects_occurrence_and_handles_cancel() {
 fn interactive_preview_roundtrips_hostile_paths_without_shell_evaluation() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = test_tempdir();
-    let home = tmp.path().join("space ' $(touch HACKED)\t\nfolder");
+    let home = tmp.path().join("space ' $(touch HACKED)\t\nfolder ");
     fs::create_dir_all(&home).unwrap();
     write_session(
         &home,
@@ -860,7 +860,7 @@ rows = sys.stdin.read().splitlines()
 row = rows[0]
 fields = row.split('\t')
 preview = next(arg.split('=', 1)[1] for arg in sys.argv[1:] if arg.startswith('--preview='))
-preview = preview.replace('{1}', shlex.quote(fields[0])).replace('{2}', shlex.quote(fields[1]))
+preview = preview.replace('{1}', shlex.quote(fields[0].strip())).replace('{2}', shlex.quote(fields[1]))
 result = subprocess.run(['/bin/sh', '-c', preview], capture_output=True, text=True)
 assert result.returncode == 0, result.stderr
 assert '> [user]' in result.stdout and 'needle preview' in result.stdout, result.stdout
@@ -892,7 +892,7 @@ print(row)
 fn session_pickers_keep_hostile_paths_in_one_row_and_out_of_the_shell() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = test_tempdir();
-    let home = tmp.path().join("a\n;touch HACKED;#\t';touch HACKED;' b");
+    let home = tmp.path().join("a\n;touch HACKED;#\t';touch HACKED;' b ");
     fs::create_dir_all(&home).unwrap();
     let path = write_session(
         &home,
@@ -911,7 +911,7 @@ if '--version' in sys.argv:
     sys.exit()
 rows = sys.stdin.read().splitlines()
 assert len(rows) == int(os.environ['ROWS']), rows
-key = shlex.quote(rows[0].split('\t')[0])
+key = shlex.quote(rows[0].split('\t')[0].strip())
 def run(command):
     env = dict(os.environ, FZF_QUERY='needle')
     result = subprocess.run(['/bin/sh', '-c', command.replace('{1}', key)],
