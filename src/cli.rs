@@ -635,22 +635,24 @@ pub struct FilterArgs {
 }
 
 impl FilterArgs {
+    /// Whether sessions of every directory are covered: `-a`/`-A`, or an
+    /// `--agent` whose sessions have no working directory. An explicit
+    /// `--dir` still applies to such an agent.
+    pub fn all_directories(&self) -> bool {
+        self.all
+            || self.all_remote
+            || (self.dir.is_none()
+                && self.agent.as_deref().is_some_and(|id| {
+                    crate::config::active_agents().any(|a| a.id == id && !a.plugin.has_cwd())
+                }))
+    }
+
     pub fn to_filters(&self) -> Vec<FieldFilter> {
         let mut filters = FieldFilter::from_options(&self.agent, &self.project);
-        if self.all || self.all_remote {
-            // --all / -A: no cwd filter
-        } else if let Some(d) = &self.dir {
-            let dir = Self::resolve_dir(d);
+        if !self.all_directories() {
             filters.push(FieldFilter {
                 field: Field::Cwd,
-                value: dir,
-            });
-        } else {
-            // Default: filter by current directory
-            let dir = Self::resolve_dir(".");
-            filters.push(FieldFilter {
-                field: Field::Cwd,
-                value: dir,
+                value: Self::resolve_dir(self.dir.as_deref().unwrap_or(".")),
             });
         }
         filters

@@ -320,6 +320,13 @@ pub trait AgentPlugin: Sync {
         None
     }
 
+    /// Whether sessions of this agent can have a working directory. When
+    /// they never do, selecting the agent lifts the default filter by the
+    /// current directory, which would hide all of them.
+    fn has_cwd(&self) -> bool {
+        true
+    }
+
     /// Resolve cwd from pre-loaded mmap data (avoids re-opening the file).
     /// Default falls back to resolve_cwd.
     fn resolve_cwd_from_mmap(&self, path: &Path, home: &Path, _mmap: &[u8]) -> Option<String> {

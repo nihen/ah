@@ -167,9 +167,20 @@ pub fn merge_filter(
 }
 
 /// The directory scope a filter applies: `{dir, all}`. `dir` is the
-/// canonical directory (the server cwd when neither `-a` nor `-d` applies).
+/// canonical directory (the server cwd by default), or null when sessions of
+/// every directory are covered.
 pub fn scope_json(filter: &FilterArgs) -> Value {
-    if filter.all {
+    scope_of(filter, filter.all_directories())
+}
+
+/// Scope of `memory`: files belong to directories even for an agent whose
+/// sessions have none, so only `all` covers every directory.
+pub fn memory_scope_json(filter: &FilterArgs) -> Value {
+    scope_of(filter, filter.all)
+}
+
+fn scope_of(filter: &FilterArgs, all: bool) -> Value {
+    if all {
         json!({ "dir": Value::Null, "all": true })
     } else {
         let dir = FilterArgs::resolve_dir(filter.dir.as_deref().unwrap_or("."));

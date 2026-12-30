@@ -3097,6 +3097,68 @@ fn muse_chats_are_listed_and_background_runs_are_subagents() {
 }
 
 #[test]
+fn an_agent_without_working_directories_needs_no_all_flag() {
+    let tmp = TempDir::new().unwrap();
+    let home = fs::canonicalize(tmp.path()).unwrap();
+    let write = |dir: &str| {
+        let dir = home.join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("s1.jsonl"),
+            concat!(
+                r#"{"type":"session_header","version":1,"session_id":"s1","agent_id":"s1","created_at":"2026-11-21T10:43:51.669000000+00:00"}"#,
+                "\n",
+                r#"{"type":"item","seq":0,"source":"runtime.onboarding","item":{"type":"message","role":"user","text":"done"},"created_at":"2026-11-21T10:43:52.000000000+00:00"}"#,
+                "\n",
+                r#"{"type":"item","seq":1,"source":"runtime","item":{"type":"message","role":"user","text":"plan the trip"},"created_at":"2026-11-21T10:43:52.000000000+00:00"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+    };
+    write("agents/agent-1/sessions");
+    write("copy/agent-1/sessions");
+    fs::write(
+        home.join(".ahrc"),
+        "[agents.mybot]\nplugin = \"muse\"\nfile_patterns = [\"~/copy/agent-*/sessions/*.jsonl\"]\n",
+    )
+    .unwrap();
+
+    // The built-in agent, and a custom one read by the same plugin.
+    for agent in ["muse", "mybot"] {
+        ah_opencode(&home)
+            .args(["log", "--agent", agent, "-o", "agent,title"])
+            .assert()
+            .success()
+            .stdout(format!("{agent}\tplan the trip\n"));
+        ah_opencode(&home)
+            .args(["show", "--agent", agent])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("plan the trip"));
+    }
+    ah_opencode(&home)
+        .args(["search", "--agent", "muse", "the trip"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("the trip"));
+    ah_opencode(&home)
+        .args(["agent", "--agent", "muse"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("muse"));
+    // An explicit directory, no agent, and agents with directories filter
+    // as before.
+    for args in [
+        &["log", "--agent", "muse", "--dir", "."][..],
+        &["log"],
+        &["log", "--agent", "claude"],
+    ] {
+        ah_opencode(&home).args(args).assert().code(1).stdout("");
+    }
+}
+
+#[test]
 fn pi_sessions_are_listed_shown_and_resumed() {
     let tmp = TempDir::new().unwrap();
     let home = fs::canonicalize(tmp.path()).unwrap();
