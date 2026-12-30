@@ -140,7 +140,7 @@ pub struct ModelList {
     unnamed_since_metered: bool,
 }
 
-fn is_model(model: &str) -> bool {
+pub(super) fn is_model(model: &str) -> bool {
     !model.is_empty() && model != "auto"
 }
 
@@ -434,6 +434,17 @@ impl<'a, 'n> LinesWith<'a, 'n> {
     }
 }
 
+/// `resolve_models`, once `resolve_last_model` was seen to agree with it.
+#[cfg(test)]
+pub fn checked_models(plugin: &dyn super::AgentPlugin, path: &Path) -> Option<ModelList> {
+    let models = plugin.resolve_models(path);
+    assert_eq!(
+        plugin.resolve_last_model(path).as_deref(),
+        models.as_ref().map(|m| m.last())
+    );
+    models
+}
+
 /// Models from the JSONL lines that contain `needle`; other lines are
 /// skipped without parsing. `model_of` sees only the values at `paths`
 /// (see `parse_json_paths`).
@@ -456,6 +467,31 @@ pub fn jsonl_models(
         }
     }
     models.non_empty()
+}
+
+/// `jsonl_models(...).last()`, read from the end of the file: the lines
+/// before the last one that names a model are not looked at.
+pub fn jsonl_last_model(
+    path: &Path,
+    needle: &[u8],
+    paths: &[&[&str]],
+    model_of: impl for<'a> Fn(&'a serde_json::Value) -> Option<&'a str>,
+) -> Option<String> {
+    let data = mmap_file(path)?;
+    let finder = memchr::memmem::FinderRev::new(needle);
+    let mut rest = &data[..];
+    while let Some(pos) = finder.rfind(rest) {
+        let start = memchr::memrchr(b'\n', &rest[..pos]).map_or(0, |i| i + 1);
+        let end = memchr::memchr(b'\n', &rest[pos..]).map_or(rest.len(), |i| pos + i);
+        if let Some(val) = parse_json_paths(&rest[start..end], paths)
+            && let Some(model) = model_of(&val).map(str::trim)
+            && is_model(model)
+        {
+            return Some(model.to_string());
+        }
+        rest = &rest[..start.saturating_sub(1)];
+    }
+    None
 }
 
 pub fn for_each_jsonl_value_bytes(data: &[u8], mut visit: impl FnMut(&serde_json::Value) -> bool) {
@@ -994,6 +1030,44 @@ mod tests {
         list.push_metered(&order(&["B"]));
         list.merge_metered();
         assert_eq!((list.joined().as_str(), list.last()), ("A,B,C", "B"));
+    }
+
+    #[test]
+    fn the_last_model_is_read_from_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let a = r#"{"model":"A"}"#;
+        let b = r#"{"model":" B "}"#;
+        // Lines with the needle that name no model.
+        let others = [
+            r#"{"model":"auto"}"#,
+            r#"{"model":""}"#,
+            r#"{"model":1}"#,
+            r#"{"text":"\"model\"","x":{"model":"C"}}"#,
+            r#"{"model":"cut"#,
+            "",
+        ]
+        .join("\n");
+        for (body, last) in [
+            (String::new(), None),
+            ("\n".to_string(), None),
+            (others.clone(), None),
+            (a.to_string(), Some("A")),
+            (format!("{a}\n{b}"), Some("B")),
+            (format!("{b}\n{a}\n"), Some("A")),
+            (format!("{a}\n{others}\n"), Some("A")),
+            (format!("\n{others}\n{b}\r\n{others}"), Some("B")),
+        ] {
+            std::fs::write(&path, &body).unwrap();
+            fn model(val: &serde_json::Value) -> Option<&str> {
+                val.get("model")?.as_str()
+            }
+            const PATHS: &[&[&str]] = &[&["model"]];
+            let found = jsonl_last_model(&path, b"\"model\"", PATHS, model);
+            assert_eq!(found.as_deref(), last, "{body:?}");
+            let all = jsonl_models(&path, b"\"model\"", PATHS, model);
+            assert_eq!(all.as_ref().map(|m| m.last()), last, "{body:?}");
+        }
     }
 
     #[test]

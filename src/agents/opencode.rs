@@ -719,9 +719,40 @@ fn text_messages_v2(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Message
 /// opencode 2), in order. Compaction summaries and responses interrupted
 /// before any text, reasoning or tool part are not answers.
 fn session_models(db: &Path, id: &str) -> Result<Option<super::common::ModelList>, String> {
+    let mut models = super::common::ModelList::default();
+    visit_models(db, id, "ASC", |model| {
+        models.push(model);
+        true
+    })?;
+    Ok(models.non_empty())
+}
+
+/// The last of `session_models`, found without reading the messages before
+/// it.
+fn last_session_model(db: &Path, id: &str) -> Result<Option<String>, String> {
+    let mut last = None;
+    visit_models(db, id, "DESC", |model| {
+        let model = model.trim();
+        if super::common::is_model(model) {
+            last = Some(model.to_string());
+        }
+        last.is_none()
+    })?;
+    Ok(last)
+}
+
+/// Visit the models of `session_models` in `order` (`ASC` or `DESC`) until
+/// `visit` returns `false`.
+fn visit_models(
+    db: &Path,
+    id: &str,
+    order: &'static str,
+    mut visit: impl FnMut(&str) -> bool,
+) -> Result<(), String> {
     with_connection(db, |conn| {
         let sql = match Schema::of(conn)? {
-            Schema::V1 => "SELECT json_extract(data, '$.modelID') FROM message \
+            Schema::V1 => format!(
+                "SELECT json_extract(data, '$.modelID') FROM message \
                  WHERE session_id = ?1 AND json_valid(data) \
                    AND json_extract(data, '$.role') = 'assistant' \
                    AND json_type(data, '$.modelID') = 'text' \
@@ -731,8 +762,8 @@ fn session_models(db: &Path, id: &str) -> Result<Option<super::common::ModelList
                      AND (json_extract(part.data, '$.type') = 'tool' \
                        OR (json_extract(part.data, '$.type') IN ('text', 'reasoning') \
                          AND trim(coalesce(json_extract(part.data, '$.text'), '')) != ''))) \
-                 ORDER BY time_created, id"
-                .to_string(),
+                 ORDER BY time_created {order}, id {order}"
+            ),
             Schema::V2 => {
                 // Guarded like `text_messages_v2`.
                 let in_parts = if has_session_parts(conn)? {
@@ -765,19 +796,20 @@ fn session_models(db: &Path, id: &str) -> Result<Option<super::common::ModelList
                          WHEN 'reasoning' THEN json_type(c.value, '$.text') = 'text' END \
                        AND (json_extract(c.value, '$.type') = 'tool' \
                          OR trim(json_extract(c.value, '$.text')) != '') END)) \
-                 ORDER BY m.seq, m.id"
+                 ORDER BY m.seq {order}, m.id {order}"
                 )
             }
         };
         let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query([id])?;
-        let mut models = super::common::ModelList::default();
         while let Some(row) = rows.next()? {
-            if let Some(model) = row.get::<_, Option<String>>(0)? {
-                models.push(&model);
+            if let Some(model) = row.get::<_, Option<String>>(0)?
+                && !visit(&model)
+            {
+                break;
             }
         }
-        Ok(models.non_empty())
+        Ok(())
     })
 }
 
@@ -1142,6 +1174,14 @@ impl AgentPlugin for OpencodePlugin {
         session_models(db, id).map_err(|e| warn_once(db, &e)).ok()?
     }
 
+    fn resolve_last_model(&self, path: &Path) -> Option<String> {
+        let (db, id) = split_virtual_path(path)?;
+        session_row(path)?;
+        last_session_model(db, id)
+            .map_err(|e| warn_once(db, &e))
+            .ok()?
+    }
+
     fn is_archived(&self, path: &Path) -> bool {
         session_row(path).is_some_and(|row| row.archived)
     }
@@ -1335,6 +1375,7 @@ fn visit_search_record(line: &serde_json::Value, visit: &mut TypedVisitor<'_>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::common::checked_models;
 
     #[test]
     fn strip_jsonc_removes_comments_and_trailing_commas() {
@@ -1777,14 +1818,13 @@ mod tests {
         .unwrap();
         drop(conn);
         assert_eq!(
-            PLUGIN
-                .resolve_models(&db.join("ses_aaa"))
+            checked_models(&PLUGIN, &db.join("ses_aaa"))
                 .map(|m| m.joined())
                 .as_deref(),
             Some("kimi-k2.7-code,deepseek-v4-pro")
         );
-        assert!(PLUGIN.resolve_models(&db.join("ses_empty")).is_none());
-        assert!(PLUGIN.resolve_models(&db.join("ses_missing")).is_none());
+        assert!(checked_models(&PLUGIN, &db.join("ses_empty")).is_none());
+        assert!(checked_models(&PLUGIN, &db.join("ses_missing")).is_none());
     }
 
     /// Turn `create_db` into what opencode 2 leaves after upgrading it: the
@@ -1958,13 +1998,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = create_db_v2(tmp.path());
         assert_eq!(
-            PLUGIN
-                .resolve_models(&db.join("ses_two"))
+            checked_models(&PLUGIN, &db.join("ses_two"))
                 .map(|m| m.joined())
                 .as_deref(),
             Some("model-a,model-b")
         );
-        assert!(PLUGIN.resolve_models(&db.join("ses_aaa")).is_none());
+        assert!(checked_models(&PLUGIN, &db.join("ses_aaa")).is_none());
     }
 
     /// `create_db_v2` plus a session whose answers are in `session_part`,
@@ -2019,7 +2058,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            PLUGIN.resolve_models(&path).map(|m| m.joined()).as_deref(),
+            checked_models(&PLUGIN, &path)
+                .map(|m| m.joined())
+                .as_deref(),
             Some("model-tool,model-text,model-inline")
         );
         let mut texts = Vec::new();
@@ -2068,7 +2109,9 @@ mod tests {
         let path = db.join("ses_two");
         assert_eq!(collect_messages(&path).len(), 4);
         assert_eq!(
-            PLUGIN.resolve_models(&path).map(|m| m.joined()).as_deref(),
+            checked_models(&PLUGIN, &path)
+                .map(|m| m.joined())
+                .as_deref(),
             Some("model-a,model-b")
         );
         let bytes = PLUGIN.session_bytes(&path).unwrap();

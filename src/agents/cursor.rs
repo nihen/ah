@@ -316,6 +316,9 @@ impl AgentPlugin for CursorPlugin {
         if let Ok(mut c) = CHAT_MODELS_CACHE.lock() {
             c.clear();
         }
+        if let Ok(mut c) = CHAT_LAST_MODEL_CACHE.lock() {
+            c.clear();
+        }
     }
 
     fn id(&self) -> &'static str {
@@ -477,6 +480,18 @@ impl AgentPlugin for CursorPlugin {
         })
     }
 
+    fn resolve_last_model(&self, path: &Path) -> Option<String> {
+        let (db, stamp) = chat_store_for(path, Path::new(""))?;
+        cached(&CHAT_LAST_MODEL_CACHE, &db, stamp, || {
+            read_last_answer_model(&db)
+        })
+        .or_else(|| {
+            chat_meta(&db, stamp)
+                .model
+                .filter(|model| super::common::is_model(model))
+        })
+    }
+
     // Subagent transcripts are not resumable chats of their own.
     fn resolve_resume_id(&self, path: &Path, home: &Path) -> Option<String> {
         if subagent_parent(path).is_some() {
@@ -525,6 +540,9 @@ static CHAT_STORE_INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedStoreIndex>
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static CHAT_META_CACHE: StoreCache<ChatMeta> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static CHAT_LAST_MODEL_CACHE: StoreCache<Option<String>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Kept apart from the metadata: finding the models visits every blob.
 static CHAT_MODELS_CACHE: StoreCache<Option<super::common::ModelList>> =
@@ -710,41 +728,82 @@ fn read_answer_models(db: &Path) -> Option<super::common::ModelList> {
     let conn = open_chat_store(db)?;
     let mut models = super::common::ModelList::default();
     // A store without `blobs`, or one that cannot be read, names no model.
-    let _ = visit_assistant_blobs(&conn, |data| {
-        let Ok(message) = serde_json::from_slice::<serde_json::Value>(data) else {
-            return;
-        };
-        let parts = message.get("content").and_then(|v| v.as_array());
-        parts
-            .into_iter()
-            .flatten()
-            .filter_map(|part| part.pointer("/providerOptions/cursor/modelName")?.as_str())
-            .filter(|model| *model != "default")
-            .for_each(|model| models.push(model));
+    let _ = visit_assistant_blobs(&conn, Order::OldestFirst, |data| {
+        for model in message_models(data) {
+            models.push(&model);
+        }
+        true
     });
     models.non_empty()
 }
 
-/// Visit the `assistant` messages of a chat store in order. Nearly all of a
-/// store, which can exceed 1 GB, is other blobs; reading only the start of
-/// those leaves the rest of them on disk, which a query on `data` would not.
-fn visit_assistant_blobs(conn: &Connection, mut visit: impl FnMut(&[u8])) -> rusqlite::Result<()> {
+/// The last of `read_answer_models`, found without visiting the blobs
+/// before it.
+fn read_last_answer_model(db: &Path) -> Option<String> {
+    let conn = open_chat_store(db)?;
+    let mut last = None;
+    let read = visit_assistant_blobs(&conn, Order::NewestFirst, |data| {
+        last = message_models(data).pop();
+        last.is_none()
+    });
+    if read.is_err() && last.is_none() {
+        // The end of the store cannot be read; its start may be.
+        return Some(read_answer_models(db)?.last().to_string());
+    }
+    last
+}
+
+/// The models named by the parts of an `assistant` message, in order.
+fn message_models(data: &[u8]) -> Vec<String> {
+    let message: serde_json::Value = serde_json::from_slice(data).unwrap_or_default();
+    let parts = message.get("content").and_then(|v| v.as_array());
+    parts
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.pointer("/providerOptions/cursor/modelName")?.as_str())
+        .map(str::trim)
+        .filter(|model| *model != "default" && super::common::is_model(model))
+        .map(str::to_string)
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum Order {
+    OldestFirst,
+    NewestFirst,
+}
+
+/// Visit the `assistant` messages of a chat store in `order` until `visit`
+/// returns `false`. Nearly all of a store, which can exceed 1 GB, is other
+/// blobs; reading only the start of those leaves the rest of them on disk,
+/// which a query on `data` would not.
+fn visit_assistant_blobs(
+    conn: &Connection,
+    order: Order,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> rusqlite::Result<()> {
     // One snapshot for the list and the blobs.
     let tx = conn.unchecked_transaction()?;
-    let rowids = tx
-        .prepare("SELECT rowid FROM blobs WHERE typeof(data) = 'blob' ORDER BY rowid")?
-        .query_map([], |row| row.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let Some(first) = rowids.first() else {
-        return Ok(());
-    };
-    let mut blob = tx.blob_open("main", "blobs", "data", *first, true)?;
+    let mut rowids = tx.prepare(match order {
+        Order::OldestFirst => "SELECT rowid FROM blobs WHERE typeof(data) = 'blob' ORDER BY rowid",
+        Order::NewestFirst => {
+            "SELECT rowid FROM blobs WHERE typeof(data) = 'blob' ORDER BY rowid DESC"
+        }
+    })?;
+    let mut blob: Option<rusqlite::blob::Blob<'_>> = None;
     let mut data = Vec::new();
-    for rowid in rowids {
+    for rowid in rowids.query_map([], |row| row.get::<_, i64>(0))? {
+        let rowid = rowid?;
         if crate::cancel::checkpoint() {
             break;
         }
-        blob.reopen(rowid)?;
+        let blob = match &mut blob {
+            Some(blob) => {
+                blob.reopen(rowid)?;
+                blob
+            }
+            none => none.insert(tx.blob_open("main", "blobs", "data", rowid, true)?),
+        };
         let mut start = [0; ASSISTANT_BLOB.len()];
         if blob.len() < start.len() {
             continue;
@@ -755,7 +814,9 @@ fn visit_assistant_blobs(conn: &Connection, mut visit: impl FnMut(&[u8])) -> rus
         }
         data.resize(blob.len(), 0);
         blob.read_at_exact(&mut data, 0)?;
-        visit(&data);
+        if !visit(&data) {
+            break;
+        }
     }
     Ok(())
 }
@@ -859,6 +920,7 @@ fn visit_search_record(val: &serde_json::Value, visit: &mut TypedVisitor<'_>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::common::checked_models;
 
     fn mkdirs(root: &Path, rels: &[&str]) {
         for rel in rels {
@@ -1190,18 +1252,18 @@ mod tests {
             Some("Status Line")
         );
         assert_eq!(
-            PLUGIN.resolve_models(&t1).map(|m| m.joined()).as_deref(),
+            checked_models(&PLUGIN, &t1).map(|m| m.joined()).as_deref(),
             Some("composer-2-fast")
         );
 
         // Placeholder title and default model are omitted.
         assert_eq!(PLUGIN.resolve_title(&t2, home), None);
-        assert!(PLUGIN.resolve_models(&t2).is_none());
+        assert!(checked_models(&PLUGIN, &t2).is_none());
 
         // Missing store.db falls back cleanly, and creating store.db later
         // inside an existing chat dir is detected without clearing caches.
         assert_eq!(PLUGIN.resolve_title(&t3, home), None);
-        assert!(PLUGIN.resolve_models(&t3).is_none());
+        assert!(checked_models(&PLUGIN, &t3).is_none());
 
         let late_dir = base.join("chats/deadbeef/44444444-dddd");
         fs::create_dir_all(&late_dir).unwrap();
@@ -1224,7 +1286,7 @@ mod tests {
         drop(late_conn);
         assert_eq!(PLUGIN.resolve_title(&t4, home).as_deref(), Some("Late DB"));
         assert_eq!(
-            PLUGIN.resolve_models(&t4).map(|m| m.joined()).as_deref(),
+            checked_models(&PLUGIN, &t4).map(|m| m.joined()).as_deref(),
             Some("composer-2-fast")
         );
 
@@ -1243,7 +1305,7 @@ mod tests {
             Some("Renamed Chat")
         );
         assert_eq!(
-            PLUGIN.resolve_models(&t1).map(|m| m.joined()).as_deref(),
+            checked_models(&PLUGIN, &t1).map(|m| m.joined()).as_deref(),
             Some("claude-4.6-opus")
         );
         drop(conn);
@@ -1282,7 +1344,7 @@ mod tests {
         }
         conn.execute("INSERT INTO blobs VALUES ('6', NULL)", [])
             .unwrap();
-        let models = PLUGIN.resolve_models(&t1).unwrap();
+        let models = checked_models(&PLUGIN, &t1).unwrap();
         assert_eq!(models.joined(), "model-b,model-a");
         assert_eq!(models.last(), "model-a");
         drop(conn);

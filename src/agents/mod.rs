@@ -189,6 +189,12 @@ pub trait AgentPlugin: Sync {
         None
     }
 
+    /// The model that answered last: `resolve_models(path)`'s `last`.
+    /// Override it when that can be found without reading the whole session.
+    fn resolve_last_model(&self, path: &Path) -> Option<String> {
+        Some(self.resolve_models(path)?.last().to_string())
+    }
+
     /// Times (Unix seconds) of the user prompts `iter_messages` yields, in
     /// order, for agents that record them outside the messages (the
     /// messages' own `time` is used otherwise). Ignored unless there is one

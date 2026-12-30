@@ -19,6 +19,14 @@ use super::common::tagged_user_body;
 use super::common::{visit_text_parts, visit_tool_call, visit_tool_output};
 use super::{AgentMemoryFile, MemoryKind, MemorySource};
 
+/// The values of a line `answer_model` looks at.
+const MODEL_PATHS: &[&[&str]] = &[&["model_id"]];
+
+/// The model of an answer.
+fn answer_model(val: &serde_json::Value) -> Option<&str> {
+    val.get("model_id")?.as_str()
+}
+
 pub static PLUGIN: GrokPlugin = GrokPlugin;
 
 /// Grok CLI (xAI, "Grok Build").
@@ -257,9 +265,11 @@ impl AgentPlugin for GrokPlugin {
     }
 
     fn resolve_models(&self, path: &Path) -> Option<super::common::ModelList> {
-        super::common::jsonl_models(path, b"\"model_id\"", &[&["model_id"]], |val| {
-            val.get("model_id")?.as_str()
-        })
+        super::common::jsonl_models(path, b"\"model_id\"", MODEL_PATHS, answer_model)
+    }
+
+    fn resolve_last_model(&self, path: &Path) -> Option<String> {
+        super::common::jsonl_last_model(path, b"\"model_id\"", MODEL_PATHS, answer_model)
     }
 
     fn resolve_title(&self, path: &Path, _home: &Path) -> Option<String> {
@@ -530,6 +540,7 @@ fn visit_search_record(val: &serde_json::Value, visit: &mut TypedVisitor<'_>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::common::checked_models;
     use std::io::Write;
 
     #[test]
@@ -775,7 +786,9 @@ mod tests {
         );
         let path = write_session(&tmp.path().join("s"), history, None);
         assert_eq!(
-            PLUGIN.resolve_models(&path).map(|m| m.joined()).as_deref(),
+            checked_models(&PLUGIN, &path)
+                .map(|m| m.joined())
+                .as_deref(),
             Some("grok-4.6-build,grok-4.7-build")
         );
     }

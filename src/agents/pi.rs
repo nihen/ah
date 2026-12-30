@@ -9,6 +9,27 @@ use super::common::{
 };
 use super::{AgentPlugin, MemoryKind, MemorySource, Message};
 
+/// The values of a line `answer_model` looks at.
+const MODEL_PATHS: &[&[&str]] = &[
+    &["type"],
+    &["message", "role"],
+    &["message", "model"],
+    &["message", "content"],
+];
+
+/// The model of an answer.
+fn answer_model(val: &serde_json::Value) -> Option<&str> {
+    let (role, message) = entry_message(val)?;
+    let answered = message
+        .get("content")
+        .and_then(|v| v.as_array())
+        .is_some_and(|parts| !parts.is_empty());
+    (role == "assistant" && answered)
+        .then(|| message.get("model")?.as_str())
+        .flatten()
+        .filter(|model| !model.is_empty())
+}
+
 pub static PLUGIN: PiPlugin = PiPlugin;
 
 /// Pi coding agent.
@@ -261,23 +282,11 @@ impl AgentPlugin for PiPlugin {
     /// The model each assistant message names. A message without content
     /// (a request that failed) did not answer.
     fn resolve_models(&self, path: &Path) -> Option<super::common::ModelList> {
-        const PATHS: &[&[&str]] = &[
-            &["type"],
-            &["message", "role"],
-            &["message", "model"],
-            &["message", "content"],
-        ];
-        super::common::jsonl_models(path, b"\"model\"", PATHS, |val| {
-            let (role, message) = entry_message(val)?;
-            let answered = message
-                .get("content")
-                .and_then(|v| v.as_array())
-                .is_some_and(|parts| !parts.is_empty());
-            (role == "assistant" && answered)
-                .then(|| message.get("model")?.as_str())
-                .flatten()
-                .filter(|model| !model.is_empty())
-        })
+        super::common::jsonl_models(path, b"\"model\"", MODEL_PATHS, answer_model)
+    }
+
+    fn resolve_last_model(&self, path: &Path) -> Option<String> {
+        super::common::jsonl_last_model(path, b"\"model\"", MODEL_PATHS, answer_model)
     }
 
     fn resolve_project(&self, path: &Path, home: &Path) -> Option<String> {
@@ -361,6 +370,7 @@ fn pi_base(home: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::agents::MessageRole;
+    use crate::agents::common::checked_models;
     use std::fs;
 
     const SESSION: &str = concat!(
@@ -462,7 +472,9 @@ mod tests {
         let (_tmp, path) = write_session("");
         // `picked-model` was only selected and `model-failed` returned nothing.
         assert_eq!(
-            PLUGIN.resolve_models(&path).map(|m| m.joined()).as_deref(),
+            checked_models(&PLUGIN, &path)
+                .map(|m| m.joined())
+                .as_deref(),
             Some("model-a,model-b")
         );
     }
