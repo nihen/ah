@@ -39,26 +39,29 @@ fn split_virtual_path(path: &Path) -> Option<(&Path, &str)> {
 /// One line per message, in the order of the chat:
 /// `{"role":…,"text":…,"time":<ms>}`.
 fn export(conn: &Connection, id: &str) -> rusqlite::Result<SessionBytes> {
+    let mut budget = SessionBudget::of_rows(
+        conn,
+        "SELECT coalesce(sum(octet_length(body)), 0) FROM messages WHERE agent_id = ?1",
+        id,
+    )?;
     let mut stmt = conn.prepare(&format!(
         "SELECT role, body, timestamp_ms FROM messages WHERE agent_id = ?1 AND {IS_MESSAGE} \
          ORDER BY seq IS NULL, seq, timestamp_ms, id"
     ))?;
     let mut rows = stmt.query([id])?;
     let mut out = Vec::new();
-    let mut budget = SessionBudget::default();
     while let Some(row) = rows.next()? {
         if crate::cancel::checkpoint() {
             return Ok(SessionBytes::Owned(Vec::new()));
-        }
-        for text in [0, 1] {
-            budget.take(row.get_ref(text)?.as_str()?.len())?;
         }
         let line = serde_json::json!({
             "role": row.get::<_, String>(0)?,
             "text": row.get::<_, String>(1)?,
             "time": row.get::<_, i64>(2)?,
-        });
-        out.extend_from_slice(line.to_string().as_bytes());
+        })
+        .to_string();
+        budget.take(line.len())?;
+        out.extend_from_slice(line.as_bytes());
         out.push(b'\n');
     }
     Ok(budget.session_bytes(out))
@@ -321,6 +324,23 @@ mod tests {
             Some(millis_to_system_time(1795257832000))
         );
         assert!(PLUGIN.session_bytes(&db.join("no-such-bot")).is_none());
+    }
+
+    #[test]
+    fn a_body_past_the_limit_fails_its_bot_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = create_db(tmp.path());
+        Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE messages SET body = replace(hex(zeroblob(?1)), '0', 'x') \
+                 WHERE agent_id = 'bot-b'",
+                [33 << 20],
+            )
+            .unwrap();
+        assert_eq!(PLUGIN.expand_sessions(&db).unwrap().len(), 2);
+        assert!(PLUGIN.session_bytes(&db.join("bot-b")).is_none());
+        assert!(PLUGIN.session_bytes(&db.join("bot-a")).is_some());
     }
 
     #[test]

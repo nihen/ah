@@ -726,6 +726,8 @@ fn open_chat_store(db: &Path) -> Option<Connection> {
 const MAX_VALUE_BYTES: usize = 4 << 20;
 /// Most models listed for a chat, which no real one comes near.
 const MAX_MODELS: usize = 256;
+/// Longest name taken for a model.
+const MAX_MODEL_NAME_BYTES: usize = 256;
 
 /// Start of an `assistant` message in a chat store's `blobs`.
 const ASSISTANT_BLOB: &[u8] = br#"{"role":"assistant""#;
@@ -739,10 +741,9 @@ fn read_answer_models(db: &Path) -> Option<super::common::ModelList> {
     // A store without `blobs`, or one that cannot be read, names no model.
     let _ = visit_assistant_blobs(&conn, Order::OldestFirst, |data| {
         for model in message_models(data) {
-            if models.all().len() == MAX_MODELS {
-                return false;
+            if models.all().len() < MAX_MODELS || models.all().contains(&model) {
+                models.push(&model);
             }
-            models.push(&model);
         }
         true
     });
@@ -774,7 +775,11 @@ fn message_models(data: &[u8]) -> Vec<String> {
         .flatten()
         .filter_map(|part| part.pointer("/providerOptions/cursor/modelName")?.as_str())
         .map(str::trim)
-        .filter(|model| *model != "default" && super::common::is_model(model))
+        .filter(|model| {
+            *model != "default"
+                && model.len() <= MAX_MODEL_NAME_BYTES
+                && super::common::is_model(model)
+        })
         .map(str::to_string)
         .collect()
 }
@@ -1355,6 +1360,12 @@ mod tests {
             .unwrap();
         }
         conn.execute("INSERT INTO blobs VALUES ('6', NULL)", [])
+            .unwrap();
+        let long = format!(
+            r#"{{"role":"assistant","content":[{{"providerOptions":{{"cursor":{{"modelName":"{}"}}}}}}]}}"#,
+            "x".repeat(MAX_MODEL_NAME_BYTES + 1)
+        );
+        conn.execute("INSERT INTO blobs VALUES ('4', ?1)", [long.as_bytes()])
             .unwrap();
         // Too large to read, so it names no model.
         let large = format!(
