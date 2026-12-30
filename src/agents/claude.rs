@@ -35,6 +35,20 @@ fn project_dir(path: &Path) -> Option<&Path> {
     }
 }
 
+/// The values of a line `answer_model` looks at.
+const MODEL_PATHS: &[&[&str]] = &[&["type"], &["message", "model"]];
+
+/// The model of an answer. `<synthetic>` marks messages Claude Code wrote
+/// itself (e.g. API errors).
+fn answer_model(val: &serde_json::Value) -> Option<&str> {
+    if val.get("type")?.as_str()? != "assistant" {
+        return None;
+    }
+    val.pointer("/message/model")?
+        .as_str()
+        .filter(|model| *model != "<synthetic>")
+}
+
 pub static PLUGIN: ClaudePlugin = ClaudePlugin;
 
 /// Recent Claude Code versions write several header records (`mode`,
@@ -294,17 +308,12 @@ impl AgentPlugin for ClaudePlugin {
         subagent_parent(path).map(str::to_string)
     }
 
-    /// `<synthetic>` marks messages Claude Code wrote itself (e.g. API errors).
     fn resolve_models(&self, path: &Path) -> Option<super::common::ModelList> {
-        const PATHS: &[&[&str]] = &[&["type"], &["message", "model"]];
-        super::common::jsonl_models(path, b"\"model\"", PATHS, |val| {
-            if val.get("type")?.as_str()? != "assistant" {
-                return None;
-            }
-            val.pointer("/message/model")?
-                .as_str()
-                .filter(|model| *model != "<synthetic>")
-        })
+        super::common::jsonl_models(path, b"\"model\"", MODEL_PATHS, answer_model)
+    }
+
+    fn resolve_last_model(&self, path: &Path) -> Option<String> {
+        super::common::jsonl_last_model(path, b"\"model\"", MODEL_PATHS, answer_model)
     }
 
     fn path_markers(&self) -> &'static [&'static str] {
@@ -663,6 +672,7 @@ fn running_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::common::checked_models;
 
     #[test]
     fn option_like_ids_are_not_resumed() {
@@ -937,14 +947,16 @@ mod tests {
         ];
         fs::write(&path, lines.join("\n")).unwrap();
         assert_eq!(
-            PLUGIN.resolve_models(&path).map(|m| m.joined()).as_deref(),
+            checked_models(&PLUGIN, &path)
+                .map(|m| m.joined())
+                .as_deref(),
             Some("claude-sonnet-5,claude-opus-5-5")
         );
         assert_eq!(
-            PLUGIN.resolve_models(&path).unwrap().last(),
+            checked_models(&PLUGIN, &path).unwrap().last(),
             "claude-sonnet-5"
         );
         fs::write(&path, lines[0]).unwrap();
-        assert!(PLUGIN.resolve_models(&path).is_none());
+        assert!(checked_models(&PLUGIN, &path).is_none());
     }
 }

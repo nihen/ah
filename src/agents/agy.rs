@@ -19,6 +19,17 @@ use super::common::tagged_user_body;
 use super::common::visit_tool_call;
 use super::{MemoryKind, MemorySource};
 
+/// The values of a line `answer_model` looks at.
+const MODEL_PATHS: &[&[&str]] = &[&["source"], &["type"], &["model"]];
+
+/// The model of an answer.
+fn answer_model(val: &serde_json::Value) -> Option<&str> {
+    let step = |key| val.get(key).and_then(|v| v.as_str());
+    (step("source") == Some("MODEL") && step("type") == Some("PLANNER_RESPONSE"))
+        .then(|| step("model"))
+        .flatten()
+}
+
 pub static PLUGIN: AgyPlugin = AgyPlugin;
 
 /// Google Antigravity CLI (`agy`).
@@ -431,13 +442,11 @@ impl AgentPlugin for AgyPlugin {
     /// Models named by the planner's replies (`"model"` on `PLANNER_RESPONSE`
     /// steps); transcripts written before Antigravity recorded it have none.
     fn resolve_models(&self, path: &Path) -> Option<super::common::ModelList> {
-        const PATHS: &[&[&str]] = &[&["source"], &["type"], &["model"]];
-        super::common::jsonl_models(path, b"\"model\"", PATHS, |val| {
-            let step = |key| val.get(key).and_then(|v| v.as_str());
-            (step("source") == Some("MODEL") && step("type") == Some("PLANNER_RESPONSE"))
-                .then(|| step("model"))
-                .flatten()
-        })
+        super::common::jsonl_models(path, b"\"model\"", MODEL_PATHS, answer_model)
+    }
+
+    fn resolve_last_model(&self, path: &Path) -> Option<String> {
+        super::common::jsonl_last_model(path, b"\"model\"", MODEL_PATHS, answer_model)
     }
 
     fn is_archived(&self, path: &Path) -> bool {
@@ -545,6 +554,7 @@ fn visit_search_record(val: &serde_json::Value, visit: &mut TypedVisitor<'_>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::common::checked_models;
     use std::io::Write;
 
     fn write_transcript(base: &Path, id: &str, body: &str) -> PathBuf {
@@ -608,7 +618,7 @@ mod tests {
             "\n",
         );
         let path = write_transcript(&base, "with-models", body);
-        let models = PLUGIN.resolve_models(&path).unwrap();
+        let models = checked_models(&PLUGIN, &path).unwrap();
         assert_eq!(models.joined(), "gemini-a,gemini-b");
         assert_eq!(models.last(), "gemini-a");
 
@@ -620,7 +630,7 @@ mod tests {
                 "\n"
             ),
         );
-        assert!(PLUGIN.resolve_models(&old).is_none());
+        assert!(checked_models(&PLUGIN, &old).is_none());
     }
 
     #[test]
