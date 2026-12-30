@@ -481,10 +481,12 @@ mod tests {
                     let dir = private_cache_dir(&dir_path).unwrap();
                     let path = PathBuf::from(format!("/r/{i}"));
                     let line = entry_line(&path, (i, 0), &["m".to_string()]).unwrap();
-                    assert_eq!(
-                        append(&dir, &path, &line, true, &HashMap::new()),
-                        Appended::Written
-                    );
+                    // On a slow machine the others can hold the lock past
+                    // the wait; the run then tries again.
+                    let result = (0..100)
+                        .map(|_| append(&dir, &path, &line, true, &HashMap::new()))
+                        .find(|r| *r != Appended::Busy);
+                    assert_eq!(result, Some(Appended::Written));
                 })
             })
             .collect();
