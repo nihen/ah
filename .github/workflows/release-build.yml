@@ -21,10 +21,13 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
+          # Cross-compiled with Zig, as in release.yml.
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: ubuntu-latest
+            macos_min: '11.0'
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: ubuntu-latest
+            macos_min: '10.12'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,4 +41,18 @@ jobs:
       - name: Install musl-tools
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: contains(matrix.target, 'apple')
+        with:
+          version: 0.17.1
+          use-cache: false
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        if: contains(matrix.target, 'apple')
+        with:
+          tool: cargo-zigbuild@0.25.1
       - run: cargo build --release --locked --target ${{ matrix.target }}
+        if: ${{ !contains(matrix.target, 'apple') }}
+      - run: cargo zigbuild --release --locked --target ${{ matrix.target }}
+        if: contains(matrix.target, 'apple')
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}

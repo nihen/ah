@@ -4,7 +4,7 @@ Treat `README.md` as the source of truth for usage and output specifications.
 
 ## Verification
 
-CI runs `cargo fmt --check`, `cargo clippy --all-targets --all-features --locked -- -D warnings`, and `cargo test --locked`. Run `make install` when verifying behavior with the installed CLI. If a change affects search performance, also benchmark representative `ah -a log` and `ah -a -q <query> log` commands.
+CI runs `cargo fmt --check`, `cargo clippy --all-targets --all-features --locked -- -D warnings`, and `cargo test --locked`. On a pull request it only lints the macOS code, on Linux; the tests run on macOS after the merge and daily (`.github/workflows/macos.yml`). For a change that may behave differently on macOS, run them before the merge with `gh workflow run macos.yml --ref <branch>`. Run `make install` when verifying behavior with the installed CLI. If a change affects search performance, also benchmark representative `ah -a log` and `ah -a -q <query> log` commands.
 
 ## Design constraints
 
