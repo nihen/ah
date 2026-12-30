@@ -3142,6 +3142,11 @@ fn an_agent_without_working_directories_needs_no_all_flag() {
         .assert()
         .success()
         .stdout(predicate::str::contains("the trip"));
+    ah_opencode(&home)
+        .args(["agent", "--agent", "muse"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("muse"));
     // An explicit directory, no agent, and agents with directories filter
     // as before.
     for args in [

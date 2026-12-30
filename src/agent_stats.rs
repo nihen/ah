@@ -186,15 +186,16 @@ pub fn current_dir_string() -> String {
         .unwrap_or_default()
 }
 
-/// `ah agent`: print the per-agent summary (cwd rows unless `-a`).
+/// `ah agent`: print the per-agent summary (cwd rows unless every directory is covered).
 pub fn run(filter: &cli::FilterArgs, output_format: cli::OutputFormat) -> Result<(), String> {
     let cwd = current_dir_string();
-    let stats = build_agent_stats(filter, if filter.all { None } else { Some(&cwd) })?;
+    let all = filter.all_directories();
+    let stats = build_agent_stats(filter, (!all).then_some(cwd.as_str()))?;
 
     // Rows are (agent, remote_name, count, latest). `remote_name` is empty
     // for local rows; structured output puts it in its own column / field so
     // consumers don't have to parse "agent (remote)" labels.
-    let mut rows: Vec<(String, String, usize, String)> = if filter.all {
+    let mut rows: Vec<(String, String, usize, String)> = if all {
         stats
             .iter()
             .map(|s| (s.agent.clone(), String::new(), s.sessions, s.latest.clone()))

@@ -787,7 +787,7 @@ fn tool_memory(p: &Params<'_>, base: &FilterArgs) -> Result<ToolOutput, String> 
     let rows: Vec<Value> = rows.into_iter().map(Value::Object).collect();
     Ok(ToolOutput::jsonl(
         json!({
-            "scope": args::scope_json(&filter),
+            "scope": args::memory_scope_json(&filter),
             "memory": rows,
             "truncated": truncated,
         }),

@@ -604,6 +604,8 @@ fn global_flags_are_defaults_that_tool_arguments_override() {
             init(),
             call(1, "log", json!({"agent": "muse"})),
             call(2, "log", json!({"agent": "muse", "dir": SESSION_CWD})),
+            call(3, "agent", json!({"agent": "muse"})),
+            call(4, "memory", json!({"agent": "muse"})),
         ],
     );
     assert_eq!(
@@ -614,6 +616,9 @@ fn global_flags_are_defaults_that_tool_arguments_override() {
         structured(&out, 2)["scope"],
         json!({"dir": SESSION_CWD, "all": false})
     );
+    assert_eq!(structured(&out, 3)["scope"]["all"], json!(true));
+    // Memory files are still those of the default directory.
+    assert_eq!(structured(&out, 4)["scope"]["all"], json!(false));
 
     let out = home.batch(
         &["--agent", "codex"],
