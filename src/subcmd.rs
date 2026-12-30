@@ -488,7 +488,12 @@ fn resolve_by_id(id: &str, home: &Path, agent: Option<&str>) -> Result<PathBuf, 
 
 fn normalize_session_ref(s: &str) -> String {
     let s = strip_ltsv_prefix(s);
-    crate::output::strip_ansi(s).trim().to_string()
+    let trimmed = crate::output::strip_ansi(s).trim().to_string();
+    // The path of a session may itself end in whitespace.
+    if trimmed != s && session_exists(Path::new(s)) {
+        return s.to_string();
+    }
+    trimmed
 }
 
 fn strip_ltsv_prefix(s: &str) -> &str {
@@ -615,6 +620,17 @@ mod tests {
             strip_ltsv_prefix_with("mydev:/tmp/session.jsonl", |s| s.starts_with("mydev:/")),
             "mydev:/tmp/session.jsonl"
         );
+    }
+
+    #[test]
+    fn whitespace_around_a_session_is_kept_only_if_the_path_has_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bot ");
+        std::fs::write(&path, "").unwrap();
+        let path = path.to_str().unwrap();
+        assert_eq!(normalize_session_ref(path), path);
+        assert_eq!(normalize_session_ref(&format!("{path} ")), path.trim());
+        assert_eq!(normalize_session_ref(" some-id\n"), "some-id");
     }
 
     #[test]

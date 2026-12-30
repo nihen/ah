@@ -7,6 +7,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
+use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
@@ -16,6 +17,7 @@ use super::common::SessionBytes;
 use super::common::canonicalize_if_exists;
 use super::common::is_safe_cli_id;
 use super::common::strip_home;
+use super::zstd_log::WholeLogSlot;
 use super::{MemoryKind, MemorySource};
 
 pub static PLUGIN: OpencodePlugin = OpencodePlugin;
@@ -318,6 +320,72 @@ fn immutable_stamp(db: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
+/// Largest value or row read from a database; SQLite fails the query that
+/// meets a larger one. The MiB above 64 is for the other columns of a row
+/// that is sorted.
+const MAX_VALUE_BYTES: i32 = 65 << 20;
+/// Largest id, title or directory of a session in a listing.
+const MAX_LISTED_BYTES: usize = 1 << 20;
+/// Most text read of one session. The largest seen are a few MiB.
+const MAX_SESSION_BYTES: usize = 128 << 20;
+/// A session that grows past this many bytes takes the slot of whole logs
+/// (see `WholeLogSlot`), so that only one such session is held at a time.
+const LARGE_SESSION_BYTES: usize = 8 << 20;
+/// Counted for each value besides its length, for what holds it: many empty
+/// values take memory too.
+const VALUE_OVERHEAD: usize = 64;
+
+/// Counts the text read of a session, to stop at `MAX_SESSION_BYTES`.
+#[derive(Default)]
+pub(super) struct SessionBudget {
+    read: usize,
+    slot: Option<WholeLogSlot>,
+}
+
+impl SessionBudget {
+    /// The budget of a session whose rows hold the bytes that `sql` sums up
+    /// from their headers (`octet_length`). For a large one it waits for the
+    /// slot here, before SQLite has loaded any of them.
+    pub(super) fn of_rows(conn: &Connection, sql: &str, id: &str) -> rusqlite::Result<Self> {
+        let total: i64 = conn
+            .prepare_cached(sql)?
+            .query_row([id], |row| row.get(0))?;
+        Ok(SessionBudget {
+            read: 0,
+            slot: (total > LARGE_SESSION_BYTES as i64).then(WholeLogSlot::acquire),
+        })
+    }
+
+    /// Count one more value of `len` bytes, before it is kept.
+    pub(super) fn take(&mut self, len: usize) -> rusqlite::Result<()> {
+        self.read = self.read.saturating_add(len + VALUE_OVERHEAD);
+        if self.read > MAX_SESSION_BYTES {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+                Some(format!(
+                    "a session is larger than {} MiB",
+                    MAX_SESSION_BYTES >> 20
+                )),
+            ));
+        }
+        if self.read > LARGE_SESSION_BYTES && self.slot.is_none() {
+            self.slot = Some(WholeLogSlot::acquire());
+        }
+        Ok(())
+    }
+
+    /// `bytes` as session bytes, which keep the slot if one was taken.
+    pub(super) fn session_bytes(self, bytes: Vec<u8>) -> SessionBytes {
+        match self.slot {
+            Some(slot) => SessionBytes::Guarded {
+                bytes,
+                _guard: Box::new(slot),
+            },
+            None => SessionBytes::Owned(bytes),
+        }
+    }
+}
+
 /// How long a query waits for a database that is locked.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -337,6 +405,8 @@ fn open_read_only(db: &Path) -> Result<CachedConnection, String> {
     }
     .map_err(|e| e.to_string())?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(|e| e.to_string())?;
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
+        .map_err(|e| e.to_string())?;
     Ok(CachedConnection {
         conn,
         immutable_stamp: stamp,
@@ -369,10 +439,10 @@ pub(super) fn with_connection<T>(
 }
 
 /// A TEXT or BLOB column as bytes (NULL and numbers as empty).
-fn column_bytes(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Vec<u8>> {
+fn column_bytes<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<&'a [u8]> {
     Ok(match row.get_ref(idx)? {
-        ValueRef::Text(b) | ValueRef::Blob(b) => b.to_vec(),
-        _ => Vec::new(),
+        ValueRef::Text(b) | ValueRef::Blob(b) => b,
+        _ => &[],
     })
 }
 
@@ -393,6 +463,25 @@ fn time_archived_expr(conn: &Connection, table: &str) -> rusqlite::Result<&'stat
     } else {
         "NULL AS time_archived"
     })
+}
+
+/// A text column of the session table, or `''` when it is too large to list:
+/// reading it would end the query, and with it the listing of the sessions
+/// after it.
+fn listed(column: &str) -> String {
+    format!(
+        "CASE WHEN octet_length({column}) > {MAX_LISTED_BYTES} THEN '' ELSE {column} END AS {column}"
+    )
+}
+
+/// The columns `row_to_session` reads.
+fn session_columns(archived_col: &str) -> String {
+    format!(
+        "{}, {}, {}, time_created, time_updated, {archived_col}",
+        listed("parent_id"),
+        listed("directory"),
+        listed("title")
+    )
 }
 
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
@@ -421,8 +510,8 @@ fn session_row(path: &Path) -> Option<SessionRow> {
         let table = Schema::of(conn)?.session_table();
         let archived_col = time_archived_expr(conn, table)?;
         conn.prepare_cached(&format!(
-            "SELECT parent_id, directory, title, time_created, time_updated, {archived_col} \
-             FROM {table} WHERE id = ?1"
+            "SELECT {} FROM {table} WHERE id = ?1",
+            session_columns(archived_col)
         ))?
         .query_row([id], row_to_session)
         .optional()
@@ -440,99 +529,136 @@ fn session_row(path: &Path) -> Option<SessionRow> {
     row
 }
 
-/// Rows of `sql` (message id, value) for a session, grouped by message.
-fn parts_by_message(
+/// The budget of an opencode session (see `SessionBudget::of_rows`).
+fn session_budget(conn: &Connection, schema: Schema, id: &str) -> rusqlite::Result<SessionBudget> {
+    let (messages, parts) = match schema {
+        Schema::V1 => ("message", "part"),
+        Schema::V2 if has_session_parts(conn)? => ("session_message", "session_part"),
+        Schema::V2 => ("session_message", "session_message"),
+    };
+    let sum = |table| {
+        format!("(SELECT coalesce(sum(octet_length(data)), 0) FROM {table} WHERE session_id = ?1)")
+    };
+    let sql = format!("SELECT {} + {}", sum(messages), sum(parts));
+    SessionBudget::of_rows(conn, &sql, id)
+}
+
+/// Rows of `sql` (message id, value) for a session, gathered by message
+/// with `add`. Empty when the command is cancelled.
+fn parts_by_message<T: Default>(
     conn: &Connection,
     sql: &str,
     id: &str,
-) -> rusqlite::Result<HashMap<String, Vec<Vec<u8>>>> {
-    let mut parts: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+    budget: &mut SessionBudget,
+    add: impl Fn(&mut T, &[u8]),
+) -> rusqlite::Result<HashMap<String, T>> {
+    let mut parts: HashMap<String, T> = HashMap::new();
     let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
-        parts
-            .entry(row.get(0)?)
-            .or_default()
-            .push(column_bytes(row, 1)?);
+        if crate::cancel::checkpoint() {
+            return Ok(HashMap::new());
+        }
+        let data = column_bytes(row, 1)?;
+        let message_id: String = row.get(0)?;
+        budget.take(message_id.len() + data.len())?;
+        add(parts.entry(message_id).or_default(), data);
     }
     Ok(parts)
 }
 
+/// Add the JSON of a part to those of its message, separated by commas.
+fn join_part(joined: &mut Vec<u8>, part: &[u8]) {
+    if !joined.is_empty() {
+        joined.push(b',');
+    }
+    joined.extend_from_slice(part);
+}
+
 /// Build the JSONL form of a session (see `OpencodePlugin`). Both queries
-/// run in one read transaction so they see the same snapshot.
-fn export_session(db: &Path, id: &str) -> Result<Vec<u8>, String> {
+/// run in one read transaction so they see the same snapshot. Empty when
+/// the command is cancelled, an error past `MAX_SESSION_BYTES`.
+fn export_session(db: &Path, id: &str) -> Result<SessionBytes, String> {
     with_connection(db, |conn| {
         let tx = conn.unchecked_transaction()?;
-        if Schema::of(&tx)? == Schema::V2 {
-            let parts = if has_session_parts(&tx)? {
+        let schema = Schema::of(&tx)?;
+        let mut budget = session_budget(&tx, schema, id)?;
+        let mut out = Vec::new();
+        if schema == Schema::V2 {
+            let mut parts = if has_session_parts(&tx)? {
                 parts_by_message(
                     &tx,
-                    "SELECT message_id, data FROM session_part \
-                     WHERE session_id = ?1 ORDER BY message_id, ordinal",
+                    "SELECT p.message_id, p.data \
+                     FROM session_part p JOIN session_message m ON m.id = p.message_id \
+                     WHERE p.session_id = ?1 AND m.session_id = ?1 \
+                     ORDER BY p.message_id, p.ordinal",
                     id,
+                    &mut budget,
+                    join_part,
                 )?
             } else {
                 HashMap::new()
             };
-            let mut out = Vec::new();
-            {
-                let mut stmt = tx.prepare_cached(
-                    "SELECT id, type, data FROM session_message \
-                     WHERE session_id = ?1 ORDER BY seq, id",
-                )?;
-                let mut rows = stmt.query([id])?;
-                while let Some(row) = rows.next()? {
-                    for (key, idx) in [("{\"id\":", 0), (",\"type\":", 1)] {
-                        let text = serde_json::Value::String(row.get(idx)?).to_string();
-                        out.extend_from_slice(key.as_bytes());
-                        out.extend_from_slice(text.as_bytes());
-                    }
-                    out.extend_from_slice(b",\"data\":");
-                    out.extend_from_slice(&column_bytes(row, 2)?);
-                    if let Some(parts) = parts.get(&row.get::<_, String>(0)?) {
-                        out.extend_from_slice(b",\"parts\":[");
-                        out.extend_from_slice(&parts.join(&b','));
-                        out.push(b']');
-                    }
-                    out.extend_from_slice(b"}\n");
+            out.reserve(budget.read);
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, type, data FROM session_message \
+                 WHERE session_id = ?1 ORDER BY seq, id",
+            )?;
+            let mut rows = stmt.query([id])?;
+            while let Some(row) = rows.next()? {
+                if crate::cancel::checkpoint() {
+                    return Ok(SessionBytes::Owned(Vec::new()));
                 }
+                let data = column_bytes(row, 2)?;
+                budget.take(data.len())?;
+                for (key, idx) in [("{\"id\":", 0), (",\"type\":", 1)] {
+                    let text = serde_json::Value::String(row.get(idx)?).to_string();
+                    budget.take(key.len() + text.len())?;
+                    out.extend_from_slice(key.as_bytes());
+                    out.extend_from_slice(text.as_bytes());
+                }
+                out.extend_from_slice(b",\"data\":");
+                out.extend_from_slice(data);
+                if let Some(parts) = parts.remove(&row.get::<_, String>(0)?) {
+                    out.extend_from_slice(b",\"parts\":[");
+                    out.extend_from_slice(&parts);
+                    out.push(b']');
+                }
+                out.extend_from_slice(b"}\n");
             }
-            tx.finish()?;
-            return Ok(out);
-        }
-        let parts = parts_by_message(
-            &tx,
-            "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY message_id, id",
-            id,
-        )?;
-
-        let mut out = Vec::new();
-        {
+        } else {
+            let mut parts = parts_by_message(
+                &tx,
+                "SELECT p.message_id, p.data FROM part p JOIN message m ON m.id = p.message_id \
+                 WHERE p.session_id = ?1 AND m.session_id = ?1 ORDER BY p.message_id, p.id",
+                id,
+                &mut budget,
+                join_part,
+            )?;
+            out.reserve(budget.read);
             let mut stmt = tx.prepare_cached(
                 "SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created, id",
             )?;
             let mut rows = stmt.query([id])?;
             while let Some(row) = rows.next()? {
+                if crate::cancel::checkpoint() {
+                    return Ok(SessionBytes::Owned(Vec::new()));
+                }
                 let message_id: String = row.get(0)?;
                 let id_json = serde_json::Value::String(message_id.clone()).to_string();
+                let data = column_bytes(row, 1)?;
+                budget.take(id_json.len() + data.len())?;
                 out.extend_from_slice(b"{\"id\":");
                 out.extend_from_slice(id_json.as_bytes());
                 out.extend_from_slice(b",\"info\":");
-                out.extend_from_slice(&column_bytes(row, 1)?);
+                out.extend_from_slice(data);
                 out.extend_from_slice(b",\"parts\":[");
-                if let Some(message_parts) = parts.get(&message_id) {
-                    for (i, part) in message_parts.iter().enumerate() {
-                        if i > 0 {
-                            out.push(b',');
-                        }
-                        out.extend_from_slice(part);
-                    }
-                }
+                out.extend_from_slice(&parts.remove(&message_id).unwrap_or_default());
                 out.extend_from_slice(b"]}\n");
             }
         }
         tx.finish()?;
-        Ok(out)
+        Ok(budget.session_bytes(out))
     })
 }
 
@@ -589,9 +715,10 @@ fn text_messages(db: &Path, id: &str) -> Result<Vec<Message>, String> {
             tx.finish()?;
             return Ok(messages);
         }
+        let mut budget = session_budget(&tx, Schema::V1, id)?;
         // One pass over the session's parts (a per-message join would rescan
         // them for every message via the session index).
-        let mut parts: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        let mut parts: HashMap<String, String> = HashMap::new();
         {
             let mut stmt = tx.prepare_cached(
                 "SELECT message_id, data FROM part WHERE session_id = ?1 \
@@ -602,9 +729,23 @@ fn text_messages(db: &Path, id: &str) -> Result<Vec<Message>, String> {
             )?;
             let mut rows = stmt.query([id])?;
             while let Some(row) = rows.next()? {
-                if let Ok(part) = serde_json::from_slice(&column_bytes(row, 1)?) {
-                    parts.entry(row.get(0)?).or_default().push(part);
+                if crate::cancel::checkpoint() {
+                    return Ok(Vec::new());
                 }
+                let data = column_bytes(row, 1)?;
+                // Only the text is kept: a parsed part can be many times
+                // larger than its JSON.
+                let part: serde_json::Value = serde_json::from_slice(data).unwrap_or_default();
+                let Some(text) = part_text(&part) else {
+                    continue;
+                };
+                let message_id: String = row.get(0)?;
+                budget.take(message_id.len() + text.len())?;
+                let texts = parts.entry(message_id).or_default();
+                if !texts.is_empty() {
+                    texts.push_str("\n\n");
+                }
+                texts.push_str(text);
             }
         }
         // Messages are collected before visiting so the read transaction is
@@ -616,13 +757,15 @@ fn text_messages(db: &Path, id: &str) -> Result<Vec<Message>, String> {
             )?;
             let mut rows = stmt.query([id])?;
             while let Some(row) = rows.next()? {
-                let message_id: String = row.get(0)?;
-                let Some(message_parts) = parts.get(&message_id) else {
+                if crate::cancel::checkpoint() {
+                    return Ok(Vec::new());
+                }
+                let Some(text) = parts.remove(&row.get::<_, String>(0)?) else {
                     continue;
                 };
                 let info: serde_json::Value =
-                    serde_json::from_slice(&column_bytes(row, 1)?).unwrap_or_default();
-                messages.extend(message_from_parts(&info, message_parts));
+                    serde_json::from_slice(column_bytes(row, 1)?).unwrap_or_default();
+                messages.extend(message_from_text(&info, text));
             }
         }
         tx.finish()?;
@@ -640,7 +783,8 @@ fn text_messages(db: &Path, id: &str) -> Result<Vec<Message>, String> {
 /// `json_extract` returns objects and arrays as text too, so every value is
 /// checked first, inside `CASE` (which evaluates only the branch it takes).
 fn text_messages_v2(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Message>> {
-    let parts = if has_session_parts(conn)? {
+    let mut budget = session_budget(conn, Schema::V2, id)?;
+    let mut parts = if has_session_parts(conn)? {
         parts_by_message(
             conn,
             &format!(
@@ -653,6 +797,8 @@ fn text_messages_v2(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Message
                  ORDER BY p.message_id, p.ordinal"
             ),
             id,
+            &mut budget,
+            |texts: &mut Vec<Vec<u8>>, text| texts.push(text.to_vec()),
         )?
     } else {
         HashMap::new()
@@ -678,11 +824,18 @@ fn text_messages_v2(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Message
     // One row per text; the texts of a message are joined like 1.x parts.
     let mut messages: Vec<(String, Message)> = Vec::new();
     while let Some(row) = rows.next()? {
+        if crate::cancel::checkpoint() {
+            return Ok(Vec::new());
+        }
         let message_id: String = row.get(0)?;
         let text = match row.get_ref(3)? {
-            ValueRef::Text(text) => String::from_utf8_lossy(text).trim().to_string(),
+            ValueRef::Text(text) => {
+                budget.take(text.len())?;
+                String::from_utf8_lossy(text).trim().to_string()
+            }
             // A message with parts has no items in `content`, hence one row.
-            _ => parts.get(&message_id).map_or_else(String::new, |texts| {
+            // Taken out, so that rows sharing an id cannot multiply the text.
+            _ => parts.remove(&message_id).map_or_else(String::new, |texts| {
                 texts
                     .iter()
                     .map(|text| String::from_utf8_lossy(text).trim().to_string())
@@ -822,35 +975,28 @@ fn search_texts_of_export(data: &[u8], visit: &mut dyn FnMut(&str) -> bool) {
     });
 }
 
-/// Text of a message: its non-synthetic, non-ignored text parts joined.
-/// Compaction summaries (`summary: true`) are not part of the conversation.
-fn message_from_parts(info: &serde_json::Value, parts: &[serde_json::Value]) -> Option<Message> {
-    let role = info.get("role").and_then(|v| v.as_str())?;
+/// Text of a 1.x part, if it is a non-synthetic, non-ignored text part.
+fn part_text(part: &serde_json::Value) -> Option<&str> {
+    let is = |key| part.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    if part.get("type")?.as_str()? != "text" || is("synthetic") || is("ignored") {
+        return None;
+    }
+    let text = part.get("text")?.as_str()?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The 1.x message `info` with the joined text of its parts. Compaction
+/// summaries (`summary: true`) are not part of the conversation.
+fn message_from_text(info: &serde_json::Value, text: String) -> Option<Message> {
     if info.get("summary").and_then(|v| v.as_bool()) == Some(true) {
         return None;
     }
-    let texts: Vec<&str> = parts
-        .iter()
-        .filter(|p| p.get("type").and_then(|v| v.as_str()) == Some("text"))
-        .filter(|p| {
-            !p.get("synthetic")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        })
-        .filter(|p| !p.get("ignored").and_then(|v| v.as_bool()).unwrap_or(false))
-        .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .collect();
-    if texts.is_empty() {
-        return None;
-    }
-    let text = texts.join("\n\n");
-    match role {
-        "user" => Some(Message::user(text).at(info.pointer("/time/created"))),
-        "assistant" => Some(Message::assistant(text).at(info.pointer("/time/created"))),
-        _ => None,
-    }
+    let message = match info.get("role")?.as_str()? {
+        "user" => Message::user(text),
+        "assistant" => Message::assistant(text),
+        _ => return None,
+    };
+    Some(message.at(info.pointer("/time/created")))
 }
 
 impl AgentPlugin for OpencodePlugin {
@@ -917,8 +1063,9 @@ impl AgentPlugin for OpencodePlugin {
             let table = Schema::of(conn)?.session_table();
             let archived_col = time_archived_expr(conn, table)?;
             let mut stmt = conn.prepare(&format!(
-                "SELECT id, parent_id, directory, title, time_created, time_updated, {archived_col} \
-                 FROM {table}"
+                "SELECT {}, {} FROM {table}",
+                listed("id"),
+                session_columns(archived_col)
             ))?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>("id")?, row_to_session(row)?))
@@ -947,6 +1094,9 @@ impl AgentPlugin for OpencodePlugin {
         let mut sessions = Vec::with_capacity(rows.len());
         let mut cache = SESSION_CACHE.lock().ok();
         for (id, row) in rows {
+            if id.is_empty() {
+                continue;
+            }
             let path = file.join(&id);
             sessions.push((path.clone(), millis_to_system_time(row.time_updated)));
             if let Some(cache) = cache.as_mut() {
@@ -979,7 +1129,6 @@ impl AgentPlugin for OpencodePlugin {
             .map_err(|e| warn_once(db, &e))
             .ok()
             .filter(|bytes| !bytes.is_empty())
-            .map(SessionBytes::Owned)
     }
 
     fn cheap_session_bytes(&self, _path: &Path) -> bool {
@@ -990,7 +1139,7 @@ impl AgentPlugin for OpencodePlugin {
         let (db, id) = split_virtual_path(path)?;
         session_row(path)?;
         let bytes = export_session(db, id).map_err(|e| warn_once(db, &e)).ok()?;
-        String::from_utf8(bytes).ok()
+        bytes.into_string()
     }
 
     fn iter_messages(&self, path: &Path, visit: &mut dyn FnMut(Message) -> bool) {
@@ -2097,6 +2246,121 @@ mod tests {
         assert_eq!(lines[1]["parts"][1]["name"], "shell");
         assert_eq!(lines[2]["parts"][0]["text"], " part one ");
         assert_eq!(PLUGIN.session_size(&path), Some(bytes.len() as u64));
+    }
+
+    #[test]
+    fn session_budget_stops_at_its_limit_and_holds_the_slot_of_large_sessions() {
+        let mut budget = SessionBudget::default();
+        budget.take(LARGE_SESSION_BYTES - VALUE_OVERHEAD).unwrap();
+        assert!(budget.slot.is_none());
+        // An empty value counts too.
+        budget.take(0).unwrap();
+        assert!(budget.slot.is_some());
+        budget
+            .take(MAX_SESSION_BYTES - LARGE_SESSION_BYTES - 2 * VALUE_OVERHEAD)
+            .unwrap();
+        let err = budget.take(1).unwrap_err().to_string();
+        assert_eq!(err, "a session is larger than 128 MiB");
+        let bytes = budget.session_bytes(b"text".to_vec());
+        assert!(matches!(bytes, SessionBytes::Guarded { .. }));
+        assert_eq!(bytes.into_string().as_deref(), Some("text"));
+    }
+
+    #[test]
+    fn a_large_column_does_not_end_the_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = create_db_v2_parts(tmp.path());
+        let before = PLUGIN.expand_sessions(&db).unwrap().len();
+        for column in ["title", "directory", "parent_id", "id"] {
+            let conn = Connection::open(&db).unwrap();
+            let changed = conn
+                .execute(
+                    &format!(
+                        "UPDATE session_v2 SET {column} = replace(hex(zeroblob(?1)), '0', 'x') \
+                         WHERE rowid = (SELECT min(rowid) FROM session_v2)"
+                    ),
+                    [MAX_VALUE_BYTES / 2 + 1],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            drop(conn);
+            let left = before - usize::from(column == "id");
+            assert_eq!(PLUGIN.expand_sessions(&db).unwrap().len(), left, "{column}");
+        }
+    }
+
+    #[test]
+    fn a_large_session_waits_for_its_slot_before_it_is_read() {
+        let conn = Connection::open_in_memory().unwrap();
+        let of = |bytes: usize| {
+            SessionBudget::of_rows(&conn, &format!("SELECT {bytes} WHERE ?1 != ''"), "id").unwrap()
+        };
+        assert!(of(LARGE_SESSION_BYTES).slot.is_none());
+        assert!(of(LARGE_SESSION_BYTES + 1).slot.is_some());
+    }
+
+    #[test]
+    fn rows_sharing_a_message_id_do_not_multiply_its_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("opencode.db");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                r#"CREATE TABLE session_v2 (id, parent_id, directory, title, time_created, time_updated);
+                 CREATE TABLE session_message (id, session_id, type, seq, data);
+                 CREATE TABLE session_part (message_id, session_id, ordinal, type, data);
+                 INSERT INTO session_v2 VALUES ('ses_dup', NULL, '/tmp', 't', 1, 1);
+                 INSERT INTO session_message VALUES
+                   ('msg_a', 'ses_dup', 'assistant', 1, '{"content":[]}'),
+                   ('msg_b', 'ses_dup', 'user', 2, '{"text":"next"}'),
+                   ('msg_a', 'ses_dup', 'assistant', 3, '{"content":[]}');
+                 INSERT INTO session_part VALUES
+                   ('msg_a', 'ses_dup', 0, 'text', '{"type":"text","text":"answer"}');"#,
+            )
+            .unwrap();
+        let messages = text_messages(&db, "ses_dup").unwrap();
+        // The query gives the part once per row; the rows after get nothing.
+        let texts: Vec<_> = messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["answer\n\nanswer", "next"]);
+    }
+
+    #[test]
+    fn parts_without_a_message_are_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = create_db_v2_parts(tmp.path());
+        let path = db.join("ses_new");
+        let before = PLUGIN.session_bytes(&path).unwrap().to_vec();
+        // Larger than SQLite may return here, so reading it would fail.
+        Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO session_part (message_id, session_id, ordinal, type, \
+                   time_created, time_updated, data) \
+                 VALUES ('msg_gone', 'ses_new', 0, 'tool', 1, 1, zeroblob(?1))",
+                [MAX_VALUE_BYTES + (1 << 20)],
+            )
+            .unwrap();
+        assert_eq!(*PLUGIN.session_bytes(&path).unwrap(), *before);
+    }
+
+    #[test]
+    fn a_value_past_the_limit_fails_its_session_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = create_db_v2_parts(tmp.path());
+        let conn = Connection::open(&db).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE session_part SET data = zeroblob(?1) WHERE rowid = \
+                   (SELECT min(rowid) FROM session_part WHERE session_id = 'ses_new')",
+                [MAX_VALUE_BYTES + (1 << 20)],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(conn);
+        let sessions = PLUGIN.expand_sessions(&db).unwrap();
+        assert!(sessions.iter().any(|(path, _)| path.ends_with("ses_new")));
+        assert!(PLUGIN.session_bytes(&db.join("ses_new")).is_none());
+        assert!(PLUGIN.session_bytes(&db.join("ses_two")).is_some());
     }
 
     #[test]

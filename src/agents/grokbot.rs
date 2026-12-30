@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use rusqlite::Connection;
 
 use super::common::for_each_jsonl_value_bytes;
-use super::opencode::{millis_to_system_time, warn_once_as, with_connection};
+use super::opencode::{SessionBudget, millis_to_system_time, warn_once_as, with_connection};
 use super::{AgentPlugin, Message, SessionBytes};
 
 pub static PLUGIN: GrokBotPlugin = GrokBotPlugin;
@@ -38,7 +38,12 @@ fn split_virtual_path(path: &Path) -> Option<(&Path, &str)> {
 
 /// One line per message, in the order of the chat:
 /// `{"role":…,"text":…,"time":<ms>}`.
-fn export(conn: &Connection, id: &str) -> rusqlite::Result<Vec<u8>> {
+fn export(conn: &Connection, id: &str) -> rusqlite::Result<SessionBytes> {
+    let mut budget = SessionBudget::of_rows(
+        conn,
+        "SELECT coalesce(sum(octet_length(body)), 0) FROM messages WHERE agent_id = ?1",
+        id,
+    )?;
     let mut stmt = conn.prepare(&format!(
         "SELECT role, body, timestamp_ms FROM messages WHERE agent_id = ?1 AND {IS_MESSAGE} \
          ORDER BY seq IS NULL, seq, timestamp_ms, id"
@@ -47,17 +52,19 @@ fn export(conn: &Connection, id: &str) -> rusqlite::Result<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         if crate::cancel::checkpoint() {
-            return Ok(Vec::new());
+            return Ok(SessionBytes::Owned(Vec::new()));
         }
         let line = serde_json::json!({
             "role": row.get::<_, String>(0)?,
             "text": row.get::<_, String>(1)?,
             "time": row.get::<_, i64>(2)?,
-        });
-        out.extend_from_slice(line.to_string().as_bytes());
+        })
+        .to_string();
+        budget.take(line.len())?;
+        out.extend_from_slice(line.as_bytes());
         out.push(b'\n');
     }
-    Ok(out)
+    Ok(budget.session_bytes(out))
 }
 
 /// First and last message times (ms) of a bot's chat.
@@ -141,7 +148,11 @@ impl AgentPlugin for GrokBotPlugin {
         Some(
             rows.into_iter()
                 .filter(|(id, _)| {
-                    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\'])
+                    !id.is_empty()
+                        && id != "."
+                        && id != ".."
+                        && !id.contains(['/', '\\'])
+                        && !id.contains(char::is_control)
                 })
                 .map(|(id, last)| (file.join(id), millis_to_system_time(last)))
                 .collect(),
@@ -166,7 +177,6 @@ impl AgentPlugin for GrokBotPlugin {
             .map_err(|e| warn_once_as("grokbot", db, &e))
             .ok()
             .filter(|bytes| !bytes.is_empty())
-            .map(SessionBytes::Owned)
     }
 
     fn cheap_session_bytes(&self, _path: &Path) -> bool {
@@ -181,7 +191,7 @@ impl AgentPlugin for GrokBotPlugin {
     }
 
     fn raw_content(&self, path: &Path) -> Option<String> {
-        String::from_utf8(self.session_bytes(path)?.to_vec()).ok()
+        self.session_bytes(path)?.into_string()
     }
 
     fn iter_messages(&self, path: &Path, visit: &mut dyn FnMut(Message) -> bool) {
@@ -317,6 +327,23 @@ mod tests {
     }
 
     #[test]
+    fn a_body_past_the_limit_fails_its_bot_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = create_db(tmp.path());
+        Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE messages SET body = replace(hex(zeroblob(?1)), '0', 'x') \
+                 WHERE agent_id = 'bot-b'",
+                [33 << 20],
+            )
+            .unwrap();
+        assert_eq!(PLUGIN.expand_sessions(&db).unwrap().len(), 2);
+        assert!(PLUGIN.session_bytes(&db.join("bot-b")).is_none());
+        assert!(PLUGIN.session_bytes(&db.join("bot-a")).is_some());
+    }
+
+    #[test]
     fn rows_that_are_not_messages_are_left_out() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("search-index.db");
@@ -330,7 +357,8 @@ mod tests {
                    (2, 'bot-a', 't0s', 'assistant', 1795257834000, NULL, 4, 1),
                    (3, 'bot-a', 't1u', 'user', 'soon', 'no time', 5, 1),
                    (4, NULL, 't0u', 'user', 1795257900000, 'whose', 3, 1),
-                   (5, '..', 't0u', 'user', 1795257900000, 'not a name', 3, 1);",
+                   (5, '..', 't0u', 'user', 1795257900000, 'not a name', 3, 1),
+                   (6, 'bot' || char(10) || 'c', 't0u', 'user', 1795257900000, 'two lines', 3, 1);",
             )
             .unwrap();
         assert_eq!(

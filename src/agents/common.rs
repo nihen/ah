@@ -97,6 +97,17 @@ pub enum SessionBytes {
     },
 }
 
+impl SessionBytes {
+    /// The bytes as text, if they are UTF-8. A held resource is released.
+    pub(super) fn into_string(self) -> Option<String> {
+        match self {
+            SessionBytes::Mmap(m) => String::from_utf8(m.to_vec()),
+            SessionBytes::Owned(v) | SessionBytes::Guarded { bytes: v, .. } => String::from_utf8(v),
+        }
+        .ok()
+    }
+}
+
 impl std::ops::Deref for SessionBytes {
     type Target = [u8];
 

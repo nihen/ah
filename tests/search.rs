@@ -843,7 +843,7 @@ fn interactive_search_selects_occurrence_and_handles_cancel() {
 fn interactive_preview_roundtrips_hostile_paths_without_shell_evaluation() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = test_tempdir();
-    let home = tmp.path().join("space ' $(touch HACKED)\t\nfolder");
+    let home = tmp.path().join("space ' $(touch HACKED)\t\nfolder ");
     fs::create_dir_all(&home).unwrap();
     write_session(
         &home,
@@ -860,7 +860,7 @@ rows = sys.stdin.read().splitlines()
 row = rows[0]
 fields = row.split('\t')
 preview = next(arg.split('=', 1)[1] for arg in sys.argv[1:] if arg.startswith('--preview='))
-preview = preview.replace('{1}', shlex.quote(fields[0])).replace('{2}', shlex.quote(fields[1]))
+preview = preview.replace('{1}', shlex.quote(fields[0].strip())).replace('{2}', shlex.quote(fields[1]))
 result = subprocess.run(['/bin/sh', '-c', preview], capture_output=True, text=True)
 assert result.returncode == 0, result.stderr
 assert '> [user]' in result.stdout and 'needle preview' in result.stdout, result.stdout
@@ -883,6 +883,76 @@ print(row)
         .success()
         .stdout(predicate::str::contains("needle preview"));
     assert!(!home.join("HACKED").exists());
+}
+
+/// A bot id or a directory name may hold any character. It must stay in the
+/// hidden key of its row, and must not run in the preview.
+#[cfg(unix)]
+#[test]
+fn session_pickers_keep_hostile_paths_in_one_row_and_out_of_the_shell() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = test_tempdir();
+    let home = tmp.path().join("a\n;touch HACKED;#\t';touch HACKED;' b ");
+    fs::create_dir_all(&home).unwrap();
+    let path = write_session(
+        &home,
+        "11111111-2222-3333-4444-555555555555",
+        &home,
+        &[json!({"type":"user", "message":{"content":"needle preview"}})],
+    );
+    fs::write(home.join("CLAUDE.md"), "remember this").unwrap();
+    let selector = tmp.path().join("fzf");
+    fs::write(
+        &selector,
+        r"#!/usr/bin/env python3
+import os, shlex, subprocess, sys
+if '--version' in sys.argv:
+    print('0.62.0 (test)')
+    sys.exit()
+rows = sys.stdin.read().splitlines()
+assert len(rows) == int(os.environ['ROWS']), rows
+key = shlex.quote(rows[0].split('\t')[0].strip())
+def run(command):
+    env = dict(os.environ, FZF_QUERY='needle')
+    result = subprocess.run(['/bin/sh', '-c', command.replace('{1}', key)],
+                            capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+preview = [a.split('=', 1)[1] for a in sys.argv if a.startswith('--preview=')][-1]
+shown = run(preview)
+assert os.environ['SHOWN'] in shown, shown
+for bind in sys.argv:
+    if bind.startswith('--bind=change:'):
+        action = run(bind.split('transform(', 1)[1][:-1])
+        assert action.startswith('change-preview-window(+') and '(+0)' not in action, action
+print(rows[0])
+",
+    )
+    .unwrap();
+    fs::set_permissions(&selector, fs::Permissions::from_mode(0o755)).unwrap();
+    let selector = selector.to_str().unwrap();
+    let memory = home.join("CLAUDE.md");
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["log"], "preview", &path),
+        (&["log", "--ltsv"], "preview", &path),
+        (&["show"], "preview", "needle preview"),
+        (&["resume", "--print"], "preview", "--resume"),
+        (&["resume", "--print", "--ltsv"], "preview", "--resume"),
+        (&["project"], "claude", home.to_str().unwrap()),
+        (&["project", "--ltsv"], "claude", home.to_str().unwrap()),
+        (&["memory"], "remember this", memory.to_str().unwrap()),
+    ];
+    for (args, shown, printed) in cases {
+        ah(&home)
+            .args(*args)
+            .args(["-i", "-s", selector, "--no-pager"])
+            .env("ROWS", "1")
+            .env("SHOWN", shown)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(*printed));
+        assert!(!home.join("HACKED").exists(), "{args:?}");
+    }
 }
 
 #[cfg(unix)]

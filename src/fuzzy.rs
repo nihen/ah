@@ -45,13 +45,26 @@ fn print_session_fields(
     crate::show::emit_session_meta_tsv(&pb, &home, fields, query, search_mode)
 }
 
-/// Reverse shell_quote: strip surrounding single quotes and unescape.
-fn strip_shell_quote(s: &str) -> String {
-    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        s[1..s.len() - 1].replace("'\"'\"'", "'")
-    } else {
-        s.to_string()
-    }
+/// A path as the hidden key of a row: `escape_tsv_lossless`, and a dot. The
+/// selector strips the whitespace around a field it expands, which the dot
+/// keeps at the end of the path.
+fn encode_key(path: &str) -> String {
+    output::escape_tsv_lossless(path) + "."
+}
+
+/// Shell source that sets `$p` to the path of the key `$1` after `label`.
+/// `printf '%b'` decodes the escapes (`\\` / `\t` / `\n` / `\r`); the dot also
+/// keeps `$(...)` from stripping newlines at the end of the path.
+fn decode_key_sh(label: &str) -> String {
+    format!("p=$(printf '%b' \"${{1#{label}}}\"); p=${{p%.}}; ")
+}
+
+/// The key of the line the selector printed: its first column without
+/// `label`, decoded from `encode_key`.
+fn selected_key(selected: &str, label: &str) -> String {
+    let first = selected.split('\t').next().unwrap_or("");
+    let key = first.strip_prefix(label).unwrap_or(first);
+    output::unescape_tsv(key.strip_suffix('.').unwrap_or(key))
 }
 
 fn resolve_selector(ia: &InteractiveArgs) -> String {
@@ -69,36 +82,21 @@ fn use_preview(ia: &InteractiveArgs, selector: &str) -> bool {
 /// Wrap `body` in a `sh -c` command that first loads the selected row's key
 /// column (field 1) into `$p`; `body` then refers to the path as `"$p"`.
 ///
+/// The key is `<label><encode_key value>`, in which a path cannot
+/// end its row or column: session ids and directory names may hold any
+/// character, and the rest of such a row would be read as the key of another.
+/// The key is only ever data here; it must not be evaluated as shell source.
+///
 /// We deliberately use the quoted `{1}` placeholder rather than fzf's raw
 /// `{r1}`: raw placeholders only exist since fzf 0.61, and older fzf (e.g.
 /// 0.44 shipped by Debian/Ubuntu) as well as `sk` pass `{r1}` through
-/// literally. `{1}` hands us the key as a literal string. When the key column
-/// is shell-quoted (`shell_quote`, session paths), `shell_quoted_key` makes
-/// `eval` perform exactly the one level of shell unquoting that `p={r1}` used
-/// to, so IDs with spaces, quotes or `$` survive. Raw keys (project cwds) are
-/// used as-is.
-///
-/// In LTSV mode the key is `<prefix>:<escape_tsv_lossless value>`: strip the
-/// label and let `printf '%b'` decode the escapes (`\\` / `\t` / `\n` / `\r`)
-/// so the preview receives the actual path even for Windows-style cwds
-/// (`C:\...`) or paths with embedded tabs/newlines. The trailing `x` guards
-/// against `$(...)` stripping trailing newlines from the decoded path.
+/// literally.
 ///
 /// fzf runs preview/transform commands with `$SHELL`, which may not be POSIX
 /// (e.g. fish). The script is therefore passed as a single-quoted argument to
 /// `sh -c`, a form every common shell parses the same way, with `{1}` as `$1`.
-fn preview_sh(shell_quoted_key: bool, ltsv: bool, path_prefix: &str, body: &str) -> String {
-    let mut script = "p=$1; ".to_string();
-    if shell_quoted_key {
-        script.push_str("eval \"p=$p\"; ");
-    }
-    if ltsv {
-        script.push_str(&format!(
-            "p=${{p#{}:}}; p=$(printf '%bx' \"$p\"); p=${{p%x}}; ",
-            path_prefix
-        ));
-    }
-    script.push_str(body);
+fn preview_sh(label: &str, body: &str) -> String {
+    let script = decode_key_sh(label) + body;
     format!("sh -c {} sh {{1}}", shell_quote(&script))
 }
 
@@ -125,30 +123,24 @@ fn fzf_version(selector: &str) -> Option<(u32, u32)> {
     Some((caps[1].parse().unwrap_or(0), caps[2].parse().unwrap_or(0)))
 }
 
-/// Build LTSV-format input for selector (legacy mode). The hidden key
-/// (column 1) is round-tripped through `unescape_tsv` after fzf selection,
-/// so it gets the **lossless** encoder; visible display values are never
-/// decoded again, so they get the **simple** encoder so backslashes appear
-/// verbatim in the picker (a project field like `C:\Users\foo` shows
-/// without doubled backslashes).
-fn build_ltsv_input<KeyEsc, ValEsc>(
+/// Build LTSV-format input for selector (legacy mode). The hidden keys
+/// (column 1) arrive encoded with `encode_key`, to be decoded after
+/// the selection; visible display values are never decoded again, so they
+/// get the **simple** encoder so backslashes appear verbatim in the picker (a
+/// project field like `C:\Users\foo` shows without doubled backslashes).
+fn build_ltsv_input(
     key_label: &str,
     keys: &[String],
     rows: &[Vec<String>],
     field_names: &[String],
-    key_escape: KeyEsc,
-    val_escape: ValEsc,
-) -> String
-where
-    KeyEsc: Fn(&str) -> String,
-    ValEsc: Fn(&str) -> String,
-{
+) -> String {
     let mut input = String::new();
     for (i, key) in keys.iter().enumerate() {
-        input.push_str(&format!("{}:{}", key_label, key_escape(key)));
+        input.push_str(key_label);
+        input.push_str(key);
         for (j, val) in rows[i].iter().enumerate() {
             input.push('\t');
-            input.push_str(&format!("{}:{}", field_names[j], val_escape(val)));
+            input.push_str(&format!("{}:{}", field_names[j], output::escape_tsv(val)));
         }
         input.push('\n');
     }
@@ -238,14 +230,14 @@ pub fn run_log(args: &SearchArgs, ia: &InteractiveArgs, filter: &FilterArgs) -> 
         return Err("No sessions found.".to_string());
     }
 
-    // Extract keys (shell-quoted paths) and display rows
+    // Extract keys (encoded paths) and display rows
     let visible_fields: Vec<&Field> = display_fields
         .iter()
         .filter(|f| **f != Field::Path)
         .collect();
     let keys: Vec<String> = sessions
         .iter()
-        .map(|s| shell_quote(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
+        .map(|s| encode_key(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
         .collect();
     let rows: Vec<Vec<String>> = sessions
         .iter()
@@ -257,6 +249,7 @@ pub fn run_log(args: &SearchArgs, ia: &InteractiveArgs, filter: &FilterArgs) -> 
         })
         .collect();
 
+    let key_label = if ltsv { "path:" } else { "" };
     let (input, with_nth) = if ltsv {
         let field_names: Vec<String> = visible_fields
             .iter()
@@ -264,10 +257,8 @@ pub fn run_log(args: &SearchArgs, ia: &InteractiveArgs, filter: &FilterArgs) -> 
             .collect();
         let mut inp = String::new();
         for (i, key) in keys.iter().enumerate() {
-            // The `path:` value is round-tripped through `unescape_tsv` after
-            // fzf selection, so encode losslessly. Display values use the
-            // simple escape since they're never decoded.
-            inp.push_str(&format!("path:{}", output::escape_tsv_lossless(key)));
+            inp.push_str(key_label);
+            inp.push_str(key);
             inp.push('\t');
             let marker = if sessions[i]
                 .fields
@@ -327,15 +318,10 @@ pub fn run_log(args: &SearchArgs, ia: &InteractiveArgs, filter: &FilterArgs) -> 
         let exe_quoted = shell_quote(&exe.to_string_lossy());
         selector_args.push(format!(
             "--preview={}",
-            preview_sh(
-                true,
-                ltsv,
-                "path",
-                &format!("{} show --color \"$p\"", exe_quoted)
-            )
+            preview_sh(key_label, &format!("{} show --color \"$p\"", exe_quoted))
         ));
         selector_args.push("--preview-window=right:60%:wrap".to_string());
-        push_preview_search_binds(&mut selector_args, &exe_quoted, ltsv, "path", &selector);
+        push_preview_search_binds(&mut selector_args, &exe_quoted, key_label, &selector);
     }
 
     let selected = match run_selector(&selector, &selector_args, &input)? {
@@ -343,17 +329,7 @@ pub fn run_log(args: &SearchArgs, ia: &InteractiveArgs, filter: &FilterArgs) -> 
         None => return Ok(()),
     };
 
-    let first = selected.split('\t').next().unwrap_or("");
-    let quoted = first.strip_prefix("path:").unwrap_or(first);
-    // In LTSV mode the `path:` value was `escape_tsv`d before being fed to
-    // the selector (paths with literal tabs/newlines could otherwise break
-    // the row); decode it back here so the recovered path matches what
-    // exists on disk.
-    let path = if ltsv {
-        strip_shell_quote(&output::unescape_tsv(quoted))
-    } else {
-        strip_shell_quote(quoted)
-    };
+    let path = selected_key(&selected, key_label);
     if path.is_empty() {
         return Ok(());
     }
@@ -407,11 +383,7 @@ pub fn run_project(
 
     let keys: Vec<String> = records
         .iter()
-        .map(|r| {
-            r.get(&ProjectField::Cwd)
-                .map_or("", |s| s.as_str())
-                .to_string()
-        })
+        .map(|r| encode_key(r.get(&ProjectField::Cwd).map_or("", |s| s.as_str())))
         .collect();
     let rows: Vec<Vec<String>> = records
         .iter()
@@ -423,20 +395,10 @@ pub fn run_project(
         })
         .collect();
 
+    let key_label = if ltsv { "cwd:" } else { "" };
     let (input, with_nth) = if ltsv {
         let field_names: Vec<String> = display_tail.iter().map(|f| f.name().to_string()).collect();
-        // The hidden `cwd:` key is round-tripped through `unescape_tsv`
-        // after selection, so use the lossless encoder. Display values are
-        // never decoded; encode them with the simple `escape_tsv` so
-        // backslashes appear verbatim in the picker.
-        let inp = build_ltsv_input(
-            "cwd",
-            &keys,
-            &rows,
-            &field_names,
-            output::escape_tsv_lossless,
-            output::escape_tsv,
-        );
+        let inp = build_ltsv_input(key_label, &keys, &rows, &field_names);
         let count = display_tail.len();
         let wn = if count == 0 {
             "--with-nth=1".to_string()
@@ -470,26 +432,16 @@ pub fn run_project(
     if preview {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah"));
         let exe_quoted = shell_quote(&exe.to_string_lossy());
-        if ltsv {
-            // In LTSV mode, {1} is "cwd:<escaped path>" — strip and decode via sh
-            selector_args.push(format!(
-                "--preview={}",
-                preview_sh(
-                    false,
-                    true,
-                    "cwd",
-                    &format!(
-                        "{} log -d \"$p\" -o agent,modified_at,title --color",
-                        exe_quoted
-                    )
+        selector_args.push(format!(
+            "--preview={}",
+            preview_sh(
+                key_label,
+                &format!(
+                    "{} log -d \"$p\" -o agent,modified_at,title --color",
+                    exe_quoted
                 )
-            ));
-        } else {
-            selector_args.push(format!(
-                "--preview={} log -d {{1}} -o agent,modified_at,title --color",
-                exe_quoted
-            ));
-        }
+            )
+        ));
         selector_args.push("--preview-window=right:60%:wrap".to_string());
     }
 
@@ -498,14 +450,7 @@ pub fn run_project(
         None => return Ok(()),
     };
 
-    let first = selected.split('\t').next().unwrap_or("");
-    let cwd_raw = first.strip_prefix("cwd:").unwrap_or(first);
-    // Symmetric to escape_tsv applied when building the LTSV input.
-    let cwd = if ltsv {
-        output::unescape_tsv(cwd_raw)
-    } else {
-        cwd_raw.to_string()
-    };
+    let cwd = selected_key(&selected, key_label);
     if cwd.is_empty() {
         return Ok(());
     }
@@ -583,7 +528,7 @@ pub fn run_show(args: &ShowArgs, ia: &InteractiveArgs, filter: &FilterArgs) -> R
         .collect();
     let keys: Vec<String> = sessions
         .iter()
-        .map(|s| shell_quote(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
+        .map(|s| encode_key(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
         .collect();
     let rows: Vec<Vec<String>> = sessions
         .iter()
@@ -630,15 +575,10 @@ pub fn run_show(args: &ShowArgs, ia: &InteractiveArgs, filter: &FilterArgs) -> R
         let exe_quoted = shell_quote(&exe.to_string_lossy());
         selector_args.push(format!(
             "--preview={}",
-            preview_sh(
-                true,
-                false,
-                "path",
-                &format!("{} show --color \"$p\"", exe_quoted)
-            )
+            preview_sh("", &format!("{} show --color \"$p\"", exe_quoted))
         ));
         selector_args.push("--preview-window=right:60%:wrap".to_string());
-        push_preview_search_binds(&mut selector_args, &exe_quoted, false, "path", &selector);
+        push_preview_search_binds(&mut selector_args, &exe_quoted, "", &selector);
     }
 
     let selected = match run_selector(&selector, &selector_args, &input)? {
@@ -646,8 +586,7 @@ pub fn run_show(args: &ShowArgs, ia: &InteractiveArgs, filter: &FilterArgs) -> R
         None => return Ok(()),
     };
 
-    let first = selected.split('\t').next().unwrap_or("");
-    let path_str = strip_shell_quote(first);
+    let path_str = selected_key(&selected, "");
     if path_str.is_empty() {
         return Ok(());
     }
@@ -734,7 +673,7 @@ pub fn run_resume(
         .collect();
     let keys: Vec<String> = sessions
         .iter()
-        .map(|s| shell_quote(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
+        .map(|s| encode_key(s.fields.get(&Field::Path).map_or("", |v| v.as_str())))
         .collect();
     let rows: Vec<Vec<String>> = sessions
         .iter()
@@ -748,23 +687,13 @@ pub fn run_resume(
 
     let ltsv = args.ltsv;
 
+    let key_label = if ltsv { "path:" } else { "" };
     let (input, with_nth) = if ltsv {
         let field_names: Vec<String> = visible_fields
             .iter()
             .map(|f| f.name().to_string())
             .collect();
-        // Lossless encoder for the round-tripped `path:` key; simple
-        // encoder for visible columns (otherwise fields like `title`
-        // containing `C:\foo` would render with doubled backslashes in
-        // the picker).
-        let inp = build_ltsv_input(
-            "path",
-            &keys,
-            &rows,
-            &field_names,
-            output::escape_tsv_lossless,
-            output::escape_tsv,
-        );
+        let inp = build_ltsv_input(key_label, &keys, &rows, &field_names);
         let count = visible_fields.len();
         (inp, format!("--with-nth=2..{}", count + 1))
     } else {
@@ -805,15 +734,10 @@ pub fn run_resume(
         let exe_quoted = shell_quote(&exe.to_string_lossy());
         selector_args.push(format!(
             "--preview={}",
-            preview_sh(
-                true,
-                ltsv,
-                "path",
-                &format!("{} show --color \"$p\"", exe_quoted)
-            )
+            preview_sh(key_label, &format!("{} show --color \"$p\"", exe_quoted))
         ));
         selector_args.push("--preview-window=right:60%:wrap".to_string());
-        push_preview_search_binds(&mut selector_args, &exe_quoted, ltsv, "path", &selector);
+        push_preview_search_binds(&mut selector_args, &exe_quoted, key_label, &selector);
     }
 
     let selected = match run_selector(&selector, &selector_args, &input)? {
@@ -821,14 +745,7 @@ pub fn run_resume(
         None => return Ok(()),
     };
 
-    let first = selected.split('\t').next().unwrap_or("");
-    let quoted = first.strip_prefix("path:").unwrap_or(first);
-    // Symmetric to escape_tsv applied when building LTSV input above.
-    let path_str = if ltsv {
-        strip_shell_quote(&output::unescape_tsv(quoted))
-    } else {
-        strip_shell_quote(quoted)
-    };
+    let path_str = selected_key(&selected, key_label);
     if path_str.is_empty() {
         return Ok(());
     }
@@ -905,8 +822,7 @@ pub fn run_resume(
 fn push_preview_search_binds(
     selector_args: &mut Vec<String>,
     exe_quoted: &str,
-    ltsv: bool,
-    path_prefix: &str,
+    key_label: &str,
     selector: &str,
 ) {
     let selector_bin = selector.rsplit('/').next().unwrap_or(selector);
@@ -933,9 +849,7 @@ fn push_preview_search_binds(
         selector_args[pos] = format!(
             "--preview={}",
             preview_sh(
-                true,
-                ltsv,
-                path_prefix,
+                key_label,
                 &format!(
                     "{} show --color --highlight=\"$FZF_QUERY\" \"$p\"",
                     exe_quoted
@@ -948,9 +862,7 @@ fn push_preview_search_binds(
     // line, which would scroll to line 1 instead of resetting to the top
     // when the user clears the query.
     let scroll_transform = preview_sh(
-        true,
-        ltsv,
-        path_prefix,
+        key_label,
         &format!(
             "if [ -z \"$FZF_QUERY\" ]; then N=0; else N=`{} show \"$p\" | grep -Fni -m1 -- \"$FZF_QUERY\" | cut -d: -f1`; test -n \"$N\" || N=0; fi; echo \"change-preview-window(+$N)\"",
             exe_quoted
@@ -1021,11 +933,10 @@ pub fn run_memory(
         .map(|r| {
             let p = r.get(&MemoryField::Path).map_or("", |s| s.as_str());
             // Expand ~ back to absolute path for preview/cat
-            if let Some(rest) = p.strip_prefix('~') {
-                format!("{}{}", home_str, rest)
-            } else {
-                p.to_string()
-            }
+            encode_key(&match p.strip_prefix('~') {
+                Some(rest) => format!("{}{}", home_str, rest),
+                None => p.to_string(),
+            })
         })
         .collect();
     let rows: Vec<Vec<String>> = records
@@ -1059,7 +970,7 @@ pub fn run_memory(
     ];
 
     if preview {
-        selector_args.push("--preview=cat {1}".to_string());
+        selector_args.push(format!("--preview={}", preview_sh("", "cat -- \"$p\"")));
         selector_args.push("--preview-window=right:60%:wrap".to_string());
     }
 
@@ -1068,7 +979,7 @@ pub fn run_memory(
         None => return Ok(()),
     };
 
-    let path = selected.split('\t').next().unwrap_or("");
+    let path = selected_key(&selected, "");
     if path.is_empty() {
         return Ok(());
     }
@@ -1135,7 +1046,7 @@ pub fn run_search_hits(
         .map(|(i, h)| {
             format!(
                 "{}\t{}\t{}\t[{}] {}  {}  {}\n",
-                output::escape_tsv_lossless(&h.path),
+                encode_key(&h.path),
                 h.position,
                 i,
                 crate::search_hits::display_text(&h.agent),
@@ -1158,7 +1069,8 @@ pub fn run_search_hits(
             "--no-color"
         };
         let script = format!(
-            "p=$(printf '%bx' \"$1\"); p=${{p%x}}; {} show --no-pager {} --at=\"$2\" -C 2 -- \"$p\"",
+            "{}{} show --no-pager {} --at=\"$2\" -C 2 -- \"$p\"",
+            decode_key_sh(""),
             shell_quote(&exe.to_string_lossy()),
             color
         );
@@ -1239,7 +1151,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let selector = fake_fzf(dir.path(), banner, exit_code);
         let mut args = vec!["--preview='ah' show --color \"$p\"".to_string()];
-        push_preview_search_binds(&mut args, "'ah'", false, "path", &selector);
+        push_preview_search_binds(&mut args, "'ah'", "", &selector);
         args
     }
 
@@ -1290,24 +1202,15 @@ mod tests {
     /// Expand `{1}` the way fzf does for `shell` (recent fzf escapes `\` and
     /// `'` for fish; POSIX shells get `'` → `'\''`) and run the resulting
     /// preview command through `shell`, returning `$p`.
-    fn eval_preview(shell: &str, ltsv: bool, key: &str) -> String {
-        eval_preview_with(shell, true, ltsv, "path", key)
-    }
-
-    fn eval_preview_with(
-        shell: &str,
-        shell_quoted_key: bool,
-        ltsv: bool,
-        path_prefix: &str,
-        key: &str,
-    ) -> String {
+    fn eval_preview(shell: &str, label: &str, key: &str) -> String {
+        // The whitespace around a field is stripped before it is quoted.
+        let key = key.trim();
         let quoted = if shell == "fish" {
             format!("'{}'", key.replace('\\', "\\\\").replace('\'', "\\'"))
         } else {
             format!("'{}'", key.replace('\'', "'\\''"))
         };
-        let cmd = preview_sh(shell_quoted_key, ltsv, path_prefix, "printf %s \"$p\"")
-            .replace("{1}", &quoted);
+        let cmd = preview_sh(label, "printf %s \"$p\"").replace("{1}", &quoted);
         let out = std::process::Command::new(shell)
             .arg("-c")
             .arg(cmd)
@@ -1321,21 +1224,23 @@ mod tests {
     #[test]
     fn preview_uses_quoted_field_placeholder_not_raw() {
         // `{r1}` needs fzf 0.61+; older fzf and sk pass it through literally.
-        let cmd = preview_sh(true, true, "path", "true");
+        let cmd = preview_sh("path:", "true");
         assert!(cmd.ends_with(" sh {1}"), "{cmd}");
         assert!(!cmd.contains("{r1}"), "{cmd}");
     }
 
     #[test]
     fn preview_prefix_round_trips_special_paths() {
-        let path = "/tmp/a b'c\"d$x`e`\\f.jsonl";
-        let ltsv_key = format!("path:{}", output::escape_tsv_lossless(&shell_quote(path)));
-        // LTSV decoding goes through `$(...)`, which would drop trailing newlines.
-        let nl_path = "/tmp/dir\n\n";
-        let nl_key = format!(
-            "path:{}",
-            output::escape_tsv_lossless(&shell_quote(nl_path))
-        );
+        let paths = [
+            "/tmp/a b'c\"d$x`e`\\f.jsonl",
+            // Decoding goes through `$(...)`, which would drop trailing newlines.
+            "/tmp/dir\n\n",
+            // Nothing of the key is evaluated, nor does it leave its column.
+            "/tmp/x.db/a\n;exit 1;#\t';exit 1;'$(exit 1)\\t\\0101\\c\r",
+            "path:cwd:",
+            "/tmp/ends in spaces \u{a0} ",
+            "/tmp/ends in dots..",
+        ];
         // fish is the common non-POSIX $SHELL; exercise it too when installed.
         for shell in ["sh", "bash", "fish"] {
             if std::process::Command::new(shell)
@@ -1347,21 +1252,13 @@ mod tests {
             {
                 continue;
             }
-            assert_eq!(
-                eval_preview(shell, false, &shell_quote(path)),
-                path,
-                "{shell}"
-            );
-            assert_eq!(eval_preview(shell, true, &ltsv_key), path, "{shell}");
-            assert_eq!(eval_preview(shell, true, &nl_key), nl_path, "{shell}");
-            // Project cwd keys are raw (not shell-quoted) `cwd:<escaped>`.
-            for cwd in [path, nl_path] {
-                let key = format!("cwd:{}", output::escape_tsv_lossless(cwd));
-                assert_eq!(
-                    eval_preview_with(shell, false, true, "cwd", &key),
-                    cwd,
-                    "{shell}"
-                );
+            for path in paths {
+                for label in ["", "path:", "cwd:"] {
+                    let key = format!("{label}{}", encode_key(path));
+                    assert!(!key.contains(['\n', '\t']), "{key:?}");
+                    assert_eq!(eval_preview(shell, label, &key), path, "{shell}");
+                    assert_eq!(selected_key(&format!("{key}\tshown"), label), path);
+                }
             }
         }
     }
