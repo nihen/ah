@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use rusqlite::Connection;
 
 use super::common::for_each_jsonl_value_bytes;
-use super::opencode::{millis_to_system_time, warn_once_as, with_connection};
+use super::opencode::{SessionBudget, millis_to_system_time, warn_once_as, with_connection};
 use super::{AgentPlugin, Message, SessionBytes};
 
 pub static PLUGIN: GrokBotPlugin = GrokBotPlugin;
@@ -38,16 +38,20 @@ fn split_virtual_path(path: &Path) -> Option<(&Path, &str)> {
 
 /// One line per message, in the order of the chat:
 /// `{"role":…,"text":…,"time":<ms>}`.
-fn export(conn: &Connection, id: &str) -> rusqlite::Result<Vec<u8>> {
+fn export(conn: &Connection, id: &str) -> rusqlite::Result<SessionBytes> {
     let mut stmt = conn.prepare(&format!(
         "SELECT role, body, timestamp_ms FROM messages WHERE agent_id = ?1 AND {IS_MESSAGE} \
          ORDER BY seq IS NULL, seq, timestamp_ms, id"
     ))?;
     let mut rows = stmt.query([id])?;
     let mut out = Vec::new();
+    let mut budget = SessionBudget::default();
     while let Some(row) = rows.next()? {
         if crate::cancel::checkpoint() {
-            return Ok(Vec::new());
+            return Ok(SessionBytes::Owned(Vec::new()));
+        }
+        for text in [0, 1] {
+            budget.take(row.get_ref(text)?.as_str()?.len())?;
         }
         let line = serde_json::json!({
             "role": row.get::<_, String>(0)?,
@@ -57,7 +61,7 @@ fn export(conn: &Connection, id: &str) -> rusqlite::Result<Vec<u8>> {
         out.extend_from_slice(line.to_string().as_bytes());
         out.push(b'\n');
     }
-    Ok(out)
+    Ok(budget.session_bytes(out))
 }
 
 /// First and last message times (ms) of a bot's chat.
@@ -141,7 +145,11 @@ impl AgentPlugin for GrokBotPlugin {
         Some(
             rows.into_iter()
                 .filter(|(id, _)| {
-                    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\'])
+                    !id.is_empty()
+                        && id != "."
+                        && id != ".."
+                        && !id.contains(['/', '\\'])
+                        && !id.contains(char::is_control)
                 })
                 .map(|(id, last)| (file.join(id), millis_to_system_time(last)))
                 .collect(),
@@ -166,7 +174,6 @@ impl AgentPlugin for GrokBotPlugin {
             .map_err(|e| warn_once_as("grokbot", db, &e))
             .ok()
             .filter(|bytes| !bytes.is_empty())
-            .map(SessionBytes::Owned)
     }
 
     fn cheap_session_bytes(&self, _path: &Path) -> bool {
@@ -181,7 +188,7 @@ impl AgentPlugin for GrokBotPlugin {
     }
 
     fn raw_content(&self, path: &Path) -> Option<String> {
-        String::from_utf8(self.session_bytes(path)?.to_vec()).ok()
+        self.session_bytes(path)?.into_string()
     }
 
     fn iter_messages(&self, path: &Path, visit: &mut dyn FnMut(Message) -> bool) {
@@ -330,7 +337,8 @@ mod tests {
                    (2, 'bot-a', 't0s', 'assistant', 1795257834000, NULL, 4, 1),
                    (3, 'bot-a', 't1u', 'user', 'soon', 'no time', 5, 1),
                    (4, NULL, 't0u', 'user', 1795257900000, 'whose', 3, 1),
-                   (5, '..', 't0u', 'user', 1795257900000, 'not a name', 3, 1);",
+                   (5, '..', 't0u', 'user', 1795257900000, 'not a name', 3, 1),
+                   (6, 'bot' || char(10) || 'c', 't0u', 'user', 1795257900000, 'two lines', 3, 1);",
             )
             .unwrap();
         assert_eq!(

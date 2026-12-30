@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use regex::Regex;
+use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags};
 
 use super::AgentPlugin;
@@ -715,8 +716,16 @@ fn open_chat_store(db: &Path) -> Option<Connection> {
     };
     let conn = conn.ok()?;
     let _ = conn.busy_timeout(Duration::from_secs(2));
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES as i32)
+        .ok()?;
     Some(conn)
 }
+
+/// Largest value read from a chat store. The largest `assistant` message
+/// seen is a third of a MiB; a larger one than this names no model.
+const MAX_VALUE_BYTES: usize = 4 << 20;
+/// Most models listed for a chat, which no real one comes near.
+const MAX_MODELS: usize = 256;
 
 /// Start of an `assistant` message in a chat store's `blobs`.
 const ASSISTANT_BLOB: &[u8] = br#"{"role":"assistant""#;
@@ -730,6 +739,9 @@ fn read_answer_models(db: &Path) -> Option<super::common::ModelList> {
     // A store without `blobs`, or one that cannot be read, names no model.
     let _ = visit_assistant_blobs(&conn, Order::OldestFirst, |data| {
         for model in message_models(data) {
+            if models.all().len() == MAX_MODELS {
+                return false;
+            }
             models.push(&model);
         }
         true
@@ -805,7 +817,7 @@ fn visit_assistant_blobs(
             none => none.insert(tx.blob_open("main", "blobs", "data", rowid, true)?),
         };
         let mut start = [0; ASSISTANT_BLOB.len()];
-        if blob.len() < start.len() {
+        if !(start.len()..=MAX_VALUE_BYTES).contains(&blob.len()) {
             continue;
         }
         blob.read_at_exact(&mut start, 0)?;
@@ -1343,6 +1355,13 @@ mod tests {
             .unwrap();
         }
         conn.execute("INSERT INTO blobs VALUES ('6', NULL)", [])
+            .unwrap();
+        // Too large to read, so it names no model.
+        let large = format!(
+            r#"{{"role":"assistant","content":[{{"providerOptions":{{"cursor":{{"modelName":"large"}}}}}},"{}"]}}"#,
+            "x".repeat(MAX_VALUE_BYTES)
+        );
+        conn.execute("INSERT INTO blobs VALUES ('5', ?1)", [large.as_bytes()])
             .unwrap();
         let models = checked_models(&PLUGIN, &t1).unwrap();
         assert_eq!(models.joined(), "model-b,model-a");

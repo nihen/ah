@@ -312,12 +312,12 @@ thread_local! {
 }
 
 /// A slot of `WHOLE_LOGS` held with the text decoded in it.
-struct WholeLogSlot {
+pub(super) struct WholeLogSlot {
     _slot: Option<Slot>,
 }
 
 impl WholeLogSlot {
-    fn acquire() -> Self {
+    pub(super) fn acquire() -> Self {
         let held = HELD_WHOLE_LOGS.get();
         HELD_WHOLE_LOGS.set(held + 1);
         WholeLogSlot {
